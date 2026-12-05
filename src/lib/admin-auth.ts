@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { cookies } from "next/headers";
 import type { AdminUserRole, PublicAdminUser } from "./admin-access-types";
@@ -16,12 +17,11 @@ const OTP_MAX_VERIFY_ATTEMPTS = 5;
 const TOTP_STEP_SECONDS = 30;
 const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
-const USERS_FILE_PATH = path.join(process.cwd(), "data", "admin-users.json");
-const CHALLENGES_FILE_PATH = path.join(
-  process.cwd(),
-  "data",
-  "otp-challenges.json"
-);
+const DATA_DIR = process.env.VERCEL
+  ? path.join(os.tmpdir(), "pujari-data")
+  : path.join(process.cwd(), "data");
+const USERS_FILE_PATH = path.join(DATA_DIR, "admin-users.json");
+const CHALLENGES_FILE_PATH = path.join(DATA_DIR, "otp-challenges.json");
 
 export interface AdminUserRecord {
   id: string;

@@ -16,13 +16,16 @@ function getLanDevOrigins(): string[] {
 }
 
 const nextConfig: NextConfig = {
-  /* config options here */
   cacheComponents: true,
   partialPrefetching: true,
   allowedDevOrigins: getLanDevOrigins(),
-  experimental: {
-    turbopackPluginRuntimeStrategy: "workerThreads",
-  },
+  ...(process.env.VERCEL
+    ? {}
+    : {
+        experimental: {
+          turbopackPluginRuntimeStrategy: "workerThreads" as const,
+        },
+      }),
   turbopack: {
     rules: {
       "*.css": {

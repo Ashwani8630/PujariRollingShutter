@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   CategoryItem,
@@ -10,7 +11,10 @@ import {
   QuoteInquiry,
 } from "./workshop-store";
 
-const STATE_FILE_PATH = path.join(process.cwd(), "data", "workshop-state.json");
+const DATA_DIR = process.env.VERCEL
+  ? path.join(os.tmpdir(), "pujari-data")
+  : path.join(process.cwd(), "data");
+const STATE_FILE_PATH = path.join(DATA_DIR, "workshop-state.json");
 
 export interface WorkshopServerState {
   products: Product[];
