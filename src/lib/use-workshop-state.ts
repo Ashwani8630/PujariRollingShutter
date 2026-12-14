@@ -6,17 +6,30 @@ import {
   DEFAULT_CATEGORIES,
   DEFAULT_PRODUCTS,
   DEFAULT_QUOTES,
+  DEFAULT_WORKSHOP_ADDRESS,
+  DEFAULT_WORKSHOP_NAME,
   DEFAULT_WORKSHOP_PHONE,
+  DEFAULT_WORKSHOP_SUBHEADING,
+  isValidWorkshopPhone,
+  normalizeWorkshopBrand,
+  normalizeWorkshopContacts,
+  normalizeWorkshopPhones,
   Product,
   QuoteInquiry,
+  readStoredBrand,
   readStoredCategories,
-  readStoredPhone,
+  readStoredContacts,
+  readStoredPhones,
   readStoredProducts,
   readStoredQuotes,
   STORAGE_KEYS,
   SYNC_CHANNEL_NAME,
+  WorkshopBrand,
+  WorkshopContact,
+  writeStoredBrand,
   writeStoredCategories,
-  writeStoredPhone,
+  writeStoredContacts,
+  writeStoredPhones,
   writeStoredProducts,
   writeStoredQuotes,
 } from "./workshop-store";
@@ -26,6 +39,14 @@ export interface SaveResult {
   error?: string;
 }
 
+const DEFAULT_WORKSHOP_CONTACTS: WorkshopContact[] = [
+  { phone: DEFAULT_WORKSHOP_PHONE },
+];
+const DEFAULT_WORKSHOP_BRAND: WorkshopBrand = {
+  name: DEFAULT_WORKSHOP_NAME,
+  subheading: DEFAULT_WORKSHOP_SUBHEADING,
+  address: DEFAULT_WORKSHOP_ADDRESS,
+};
 const listeners = new Set<() => void>();
 let cachedProductsRaw: string | null = null;
 let cachedProductsVal: Product[] = DEFAULT_PRODUCTS;
@@ -33,7 +54,10 @@ let cachedCategoriesRaw: string | null = null;
 let cachedCategoriesVal: CategoryItem[] = DEFAULT_CATEGORIES;
 let cachedQuotesRaw: string | null = null;
 let cachedQuotesVal: QuoteInquiry[] = DEFAULT_QUOTES;
-let cachedPhoneVal: string = DEFAULT_WORKSHOP_PHONE;
+let cachedContactsRaw: string | null = null;
+let cachedContactsVal: WorkshopContact[] = DEFAULT_WORKSHOP_CONTACTS;
+let cachedBrandRaw: string | null = null;
+let cachedBrandVal: WorkshopBrand = DEFAULT_WORKSHOP_BRAND;
 let syncInFlight: Promise<void> | null = null;
 
 function notifyAll() {
@@ -56,6 +80,11 @@ async function syncFromServer(): Promise<void> {
         categories?: CategoryItem[];
         quotes?: QuoteInquiry[];
         workshopPhone?: string;
+        workshopPhones?: string[];
+        workshopContacts?: WorkshopContact[];
+        workshopName?: string;
+        workshopSubheading?: string;
+        workshopAddress?: string;
       };
       if (!data.ok) return;
 
@@ -84,14 +113,40 @@ async function syncFromServer(): Promise<void> {
           changed = true;
         }
       }
+      const hasServerContacts =
+        (Array.isArray(data.workshopContacts) &&
+          data.workshopContacts.length > 0) ||
+        (Array.isArray(data.workshopPhones) && data.workshopPhones.length > 0) ||
+        (typeof data.workshopPhone === "string" && data.workshopPhone.trim());
+      if (hasServerContacts) {
+        const nextContacts = normalizeWorkshopContacts(
+          data.workshopContacts,
+          data.workshopPhones,
+          data.workshopPhone
+        );
+        const nextRaw = JSON.stringify(nextContacts);
+        if (window.localStorage.getItem(STORAGE_KEYS.contacts) !== nextRaw) {
+          writeStoredContacts(nextContacts);
+          cachedContactsRaw = null;
+          changed = true;
+        }
+      }
       if (
-        typeof data.workshopPhone === "string" &&
-        data.workshopPhone.trim() &&
-        window.localStorage.getItem(STORAGE_KEYS.phone) !==
-          data.workshopPhone.trim()
+        typeof data.workshopName === "string" ||
+        typeof data.workshopSubheading === "string" ||
+        typeof data.workshopAddress === "string"
       ) {
-        writeStoredPhone(data.workshopPhone.trim());
-        changed = true;
+        const nextBrand = normalizeWorkshopBrand({
+          name: data.workshopName,
+          subheading: data.workshopSubheading,
+          address: data.workshopAddress,
+        });
+        const nextRaw = JSON.stringify(nextBrand);
+        if (window.localStorage.getItem(STORAGE_KEYS.brand) !== nextRaw) {
+          writeStoredBrand(nextBrand);
+          cachedBrandRaw = null;
+          changed = true;
+        }
       }
 
       if (changed) {
@@ -112,6 +167,11 @@ function pushAdminStatePatch(patch: {
   categories?: CategoryItem[];
   quotes?: QuoteInquiry[];
   workshopPhone?: string;
+  workshopPhones?: string[];
+  workshopContacts?: WorkshopContact[];
+  workshopName?: string;
+  workshopSubheading?: string;
+  workshopAddress?: string;
 }) {
   if (typeof window === "undefined") return;
   void fetch("/api/workshop", {
@@ -132,6 +192,9 @@ function subscribeWorkshop(callback: () => void): () => void {
       e.key === STORAGE_KEYS.categories ||
       e.key === STORAGE_KEYS.quotes ||
       e.key === STORAGE_KEYS.phone ||
+      e.key === STORAGE_KEYS.phones ||
+      e.key === STORAGE_KEYS.contacts ||
+      e.key === STORAGE_KEYS.brand ||
       e.key === null
     ) {
       callback();
@@ -196,16 +259,40 @@ function getQuotesSnapshot(): QuoteInquiry[] {
   }
 }
 
-function getPhoneSnapshot(): string {
-  if (typeof window === "undefined") return DEFAULT_WORKSHOP_PHONE;
-  cachedPhoneVal = readStoredPhone();
-  return cachedPhoneVal;
+function getContactsSnapshot(): WorkshopContact[] {
+  if (typeof window === "undefined") return DEFAULT_WORKSHOP_CONTACTS;
+  try {
+    const rawContacts = window.localStorage.getItem(STORAGE_KEYS.contacts);
+    const rawList = window.localStorage.getItem(STORAGE_KEYS.phones);
+    const single = window.localStorage.getItem(STORAGE_KEYS.phone);
+    const cacheKey = `${rawContacts || ""}||${rawList || ""}||${single || ""}`;
+    if (cacheKey === cachedContactsRaw) return cachedContactsVal;
+    cachedContactsRaw = cacheKey;
+    cachedContactsVal = readStoredContacts();
+    return cachedContactsVal;
+  } catch {
+    return DEFAULT_WORKSHOP_CONTACTS;
+  }
+}
+
+function getBrandSnapshot(): WorkshopBrand {
+  if (typeof window === "undefined") return DEFAULT_WORKSHOP_BRAND;
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEYS.brand);
+    if (raw === cachedBrandRaw) return cachedBrandVal;
+    cachedBrandRaw = raw;
+    cachedBrandVal = readStoredBrand();
+    return cachedBrandVal;
+  } catch {
+    return DEFAULT_WORKSHOP_BRAND;
+  }
 }
 
 const getServerProducts = () => DEFAULT_PRODUCTS;
 const getServerCategories = () => DEFAULT_CATEGORIES;
 const getServerQuotes = () => DEFAULT_QUOTES;
-const getServerPhone = () => DEFAULT_WORKSHOP_PHONE;
+const getServerContacts = () => DEFAULT_WORKSHOP_CONTACTS;
+const getServerBrand = () => DEFAULT_WORKSHOP_BRAND;
 
 export function useWorkshopState() {
   useEffect(() => {
@@ -232,10 +319,17 @@ export function useWorkshopState() {
     getQuotesSnapshot,
     getServerQuotes
   );
-  const workshopPhone = useSyncExternalStore(
+  const workshopContacts = useSyncExternalStore(
     subscribeWorkshop,
-    getPhoneSnapshot,
-    getServerPhone
+    getContactsSnapshot,
+    getServerContacts
+  );
+  const workshopPhones = workshopContacts.map((c) => c.phone);
+  const workshopPhone = workshopPhones[0] || DEFAULT_WORKSHOP_PHONE;
+  const workshopBrand = useSyncExternalStore(
+    subscribeWorkshop,
+    getBrandSnapshot,
+    getServerBrand
   );
 
   const updateProducts = useCallback(
@@ -381,18 +475,71 @@ export function useWorkshopState() {
     []
   );
 
-  const updateWorkshopPhone = useCallback((phone: string): SaveResult => {
-    const trimmed = phone.trim();
-    if (!trimmed) {
-      return { ok: false, error: "Phone number cannot be empty." };
-    }
-    const result = writeStoredPhone(trimmed);
-    if (result.ok) {
-      notifyAll();
-      pushAdminStatePatch({ workshopPhone: trimmed });
-    }
-    return result;
-  }, []);
+  const updateWorkshopContacts = useCallback(
+    (contacts: WorkshopContact[]): SaveResult => {
+      const valid = contacts.filter(
+        (c) => typeof c.phone === "string" && isValidWorkshopPhone(c.phone)
+      );
+      if (valid.length === 0) {
+        return {
+          ok: false,
+          error: "At least one valid workshop phone number is required.",
+        };
+      }
+      const normalized = normalizeWorkshopContacts(valid);
+      const result = writeStoredContacts(normalized);
+      if (result.ok) {
+        cachedContactsRaw = null;
+        notifyAll();
+        pushAdminStatePatch({
+          workshopContacts: normalized,
+          workshopPhones: normalized.map((c) => c.phone),
+          workshopPhone: normalized[0].phone,
+        });
+      }
+      return result;
+    },
+    []
+  );
+
+  const updateWorkshopPhones = useCallback(
+    (phones: string[]): SaveResult => {
+      const valid = phones.map((p) => p.trim()).filter(isValidWorkshopPhone);
+      if (valid.length === 0) {
+        return {
+          ok: false,
+          error: "At least one valid workshop phone number is required.",
+        };
+      }
+      const normalized = normalizeWorkshopPhones(valid);
+      const result = writeStoredPhones(normalized);
+      if (result.ok) {
+        cachedContactsRaw = null;
+        notifyAll();
+        pushAdminStatePatch({
+          workshopPhones: normalized,
+          workshopPhone: normalized[0],
+        });
+      }
+      return result;
+    },
+    []
+  );
+
+  const updateWorkshopPhone = useCallback(
+    (phone: string): SaveResult => {
+      const trimmed = phone.trim();
+      if (!isValidWorkshopPhone(trimmed)) {
+        return {
+          ok: false,
+          error: "Please enter a valid workshop phone number.",
+        };
+      }
+      const existing = readStoredPhones();
+      return updateWorkshopPhones([trimmed, ...existing.slice(1)]);
+    },
+    [updateWorkshopPhones]
+  );
 
   const addQuoteInquiry = useCallback(
     (input: {
@@ -457,17 +604,56 @@ export function useWorkshopState() {
     []
   );
 
+  const updateWorkshopBrand = useCallback(
+    (brand: { name: string; subheading: string; address: string }): SaveResult => {
+      const trimmedName = brand.name.trim();
+      const trimmedSub = brand.subheading.trim();
+      const trimmedAddr = brand.address.trim();
+      if (!trimmedName) {
+        return { ok: false, error: "Workshop name cannot be empty." };
+      }
+      if (!trimmedAddr) {
+        return { ok: false, error: "Shop address cannot be empty." };
+      }
+      const normalized = normalizeWorkshopBrand({
+        name: trimmedName,
+        subheading: trimmedSub,
+        address: trimmedAddr,
+      });
+      const result = writeStoredBrand(normalized);
+      if (result.ok) {
+        cachedBrandRaw = null;
+        notifyAll();
+        pushAdminStatePatch({
+          workshopName: normalized.name,
+          workshopSubheading: normalized.subheading,
+          workshopAddress: normalized.address,
+        });
+      }
+      return result;
+    },
+    []
+  );
+
   return {
     products,
     categories,
     quotes,
     workshopPhone,
+    workshopPhones,
+    workshopContacts,
+    workshopName: workshopBrand.name,
+    workshopSubheading: workshopBrand.subheading,
+    workshopAddress: workshopBrand.address,
     updateProducts,
     updateCategories,
     renameCategoryAndProducts,
     deleteCategoryAndReassign,
     updateQuotes,
     updateWorkshopPhone,
+    updateWorkshopPhones,
+    updateWorkshopContacts,
+    updateWorkshopBrand,
     addQuoteInquiry,
   };
 }

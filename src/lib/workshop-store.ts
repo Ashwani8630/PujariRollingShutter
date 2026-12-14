@@ -89,6 +89,22 @@ export const GAUGE_OPTIONS: string[] = [
 ];
 
 export const DEFAULT_WORKSHOP_PHONE = "+91 98220 23489";
+export const DEFAULT_WORKSHOP_NAME = "Pujari Rolling Shutter & Labour Works";
+export const DEFAULT_WORKSHOP_SUBHEADING =
+  "Wall Gates · Rolling Shutters · Steel Windows · Light Vents";
+export const DEFAULT_WORKSHOP_ADDRESS =
+  "Unit 14, Foundry Industrial Yard · Mon–Sat 8:00 AM – 6:00 PM";
+
+export interface WorkshopBrand {
+  name: string;
+  subheading: string;
+  address: string;
+}
+
+export interface WorkshopContact {
+  name?: string;
+  phone: string;
+}
 
 export const DEFAULT_PRODUCTS: Product[] = [
   {
@@ -250,6 +266,9 @@ export const STORAGE_KEYS = {
   categories: "pujari_categories_v2",
   quotes: "pujari_quotes_v2",
   phone: "pujari_workshop_phone_v2",
+  phones: "pujari_workshop_phones_v2",
+  contacts: "pujari_workshop_contacts_v2",
+  brand: "pujari_workshop_brand_v2",
 } as const;
 
 export const SYNC_CHANNEL_NAME = "pujari_workshop_sync_v2";
@@ -474,33 +493,273 @@ export function writeStoredQuotes(quotes: QuoteInquiry[]): {
   }
 }
 
-export function readStoredPhone(): string {
-  if (typeof window === "undefined") return DEFAULT_WORKSHOP_PHONE;
-  try {
-    return (
-      window.localStorage.getItem(STORAGE_KEYS.phone) || DEFAULT_WORKSHOP_PHONE
-    );
-  } catch {
-    return DEFAULT_WORKSHOP_PHONE;
+export function normalizePhoneKey(phone: string): string {
+  return phone.replace(/[\s()-]/g, "").trim();
+}
+
+export function validateWorkshopPhone(phone: string): {
+  valid: boolean;
+  error?: string;
+} {
+  const trimmed = phone.trim();
+  if (!trimmed) {
+    return { valid: false, error: "Phone number cannot be empty." };
   }
+  if (!/^\+?[\d\s()-]+$/.test(trimmed)) {
+    return {
+      valid: false,
+      error: "Phone number may contain only digits, spaces, +, -, and ( ).",
+    };
+  }
+  const digits = trimmed.replace(/\D/g, "");
+  if (digits.length < 10 || digits.length > 15) {
+    return {
+      valid: false,
+      error: "Please enter a valid mobile number (at least 10 digits, max 15).",
+    };
+  }
+  if (/^(\d)\1+$/.test(digits) || /^(\d)\1{9}$/.test(digits.slice(-10))) {
+    return {
+      valid: false,
+      error: "Please enter a real mobile number (repeated digits are not valid).",
+    };
+  }
+  if (digits.length === 10 && digits.startsWith("0")) {
+    return {
+      valid: false,
+      error: "A 10-digit mobile number cannot start with 0.",
+    };
+  }
+  if (trimmed.startsWith("+91")) {
+    const local = digits.slice(2);
+    if (local.length !== 10 || !/^[6-9]\d{9}$/.test(local)) {
+      return {
+        valid: false,
+        error:
+          "Please enter a valid 10-digit Indian mobile number after +91 (starting with 6–9).",
+      };
+    }
+  }
+  return { valid: true };
+}
+
+export function isValidWorkshopPhone(phone: string): boolean {
+  return validateWorkshopPhone(phone).valid;
+}
+
+export function normalizeWorkshopPhones(
+  phones?: unknown,
+  fallbackSingle?: unknown
+): string[] {
+  const candidates: string[] = [];
+  if (Array.isArray(phones)) {
+    for (const item of phones) {
+      if (typeof item === "string") {
+        candidates.push(item.trim());
+      }
+    }
+  }
+  if (candidates.length === 0 && typeof fallbackSingle === "string") {
+    candidates.push(fallbackSingle.trim());
+  }
+
+  const seen = new Set<string>();
+  const valid: string[] = [];
+  for (const raw of candidates) {
+    if (!raw || !isValidWorkshopPhone(raw)) continue;
+    const key = normalizePhoneKey(raw);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    valid.push(raw);
+  }
+  return valid.length > 0 ? valid : [DEFAULT_WORKSHOP_PHONE];
+}
+
+export function normalizeWorkshopContacts(
+  contacts?: unknown,
+  legacyPhones?: unknown,
+  fallbackSingle?: unknown
+): WorkshopContact[] {
+  const rawItems: Array<{ name?: string; phone: string }> = [];
+  if (Array.isArray(contacts)) {
+    for (const item of contacts) {
+      if (typeof item === "string") {
+        rawItems.push({ phone: item.trim() });
+      } else if (item && typeof item === "object") {
+        const rec = item as Record<string, unknown>;
+        if (typeof rec.phone === "string") {
+          const cleanName =
+            typeof rec.name === "string" ? rec.name.trim().slice(0, 60) : "";
+          rawItems.push({
+            phone: rec.phone.trim(),
+            ...(cleanName ? { name: cleanName } : {}),
+          });
+        }
+      }
+    }
+  }
+  if (rawItems.length === 0) {
+    const phones = normalizeWorkshopPhones(legacyPhones, fallbackSingle);
+    return phones.map((phone) => ({ phone }));
+  }
+
+  const seen = new Set<string>();
+  const valid: WorkshopContact[] = [];
+  for (const item of rawItems) {
+    if (!item.phone || !isValidWorkshopPhone(item.phone)) continue;
+    const key = normalizePhoneKey(item.phone);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    valid.push(item.name ? { name: item.name, phone: item.phone } : { phone: item.phone });
+  }
+  if (valid.length > 0) return valid;
+  return normalizeWorkshopPhones(legacyPhones, fallbackSingle).map((phone) => ({
+    phone,
+  }));
+}
+
+export function readStoredContacts(): WorkshopContact[] {
+  if (typeof window === "undefined") return [{ phone: DEFAULT_WORKSHOP_PHONE }];
+  try {
+    const rawContacts = window.localStorage.getItem(STORAGE_KEYS.contacts);
+    const rawPhones = window.localStorage.getItem(STORAGE_KEYS.phones);
+    const single = window.localStorage.getItem(STORAGE_KEYS.phone);
+    if (rawContacts) {
+      return normalizeWorkshopContacts(
+        JSON.parse(rawContacts),
+        rawPhones ? JSON.parse(rawPhones) : undefined,
+        single
+      );
+    }
+    if (rawPhones) {
+      return normalizeWorkshopContacts(undefined, JSON.parse(rawPhones), single);
+    }
+    return normalizeWorkshopContacts(undefined, undefined, single);
+  } catch {
+    return [{ phone: DEFAULT_WORKSHOP_PHONE }];
+  }
+}
+
+export function writeStoredContacts(contacts: WorkshopContact[]): {
+  ok: boolean;
+  contacts?: WorkshopContact[];
+  error?: string;
+} {
+  const normalized = normalizeWorkshopContacts(contacts);
+  const phones = normalized.map((c) => c.phone);
+  if (typeof window === "undefined") {
+    return { ok: true, contacts: normalized };
+  }
+  try {
+    window.localStorage.setItem(STORAGE_KEYS.contacts, JSON.stringify(normalized));
+    window.localStorage.setItem(STORAGE_KEYS.phones, JSON.stringify(phones));
+    window.localStorage.setItem(STORAGE_KEYS.phone, phones[0]);
+    broadcastSync("phone");
+    return { ok: true, contacts: normalized };
+  } catch {
+    return { ok: false, error: "Could not save workshop contact numbers." };
+  }
+}
+
+export function readStoredPhones(): string[] {
+  return readStoredContacts().map((c) => c.phone);
+}
+
+export function writeStoredPhones(phones: string[]): {
+  ok: boolean;
+  phones?: string[];
+  error?: string;
+} {
+  const existing = readStoredContacts();
+  const byKey = new Map(
+    existing.map((c) => [normalizePhoneKey(c.phone), c.name])
+  );
+  const normalizedPhones = normalizeWorkshopPhones(phones);
+  const nextContacts: WorkshopContact[] = normalizedPhones.map((phone) => {
+    const name = byKey.get(normalizePhoneKey(phone));
+    return name ? { name, phone } : { phone };
+  });
+  const res = writeStoredContacts(nextContacts);
+  return res.ok
+    ? { ok: true, phones: normalizedPhones }
+    : { ok: false, error: res.error };
+}
+
+export function readStoredPhone(): string {
+  return readStoredPhones()[0] || DEFAULT_WORKSHOP_PHONE;
 }
 
 export function writeStoredPhone(phone: string): {
   ok: boolean;
   error?: string;
 } {
-  if (typeof window === "undefined") return { ok: true };
+  const existing = readStoredPhones();
+  return writeStoredPhones([phone, ...existing.slice(1)]);
+}
+
+export function normalizeWorkshopBrand(raw?: unknown): WorkshopBrand {
+  const input =
+    raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const name =
+    typeof input.name === "string" && input.name.trim()
+      ? input.name.trim().slice(0, 100)
+      : DEFAULT_WORKSHOP_NAME;
+  const subheading =
+    typeof input.subheading === "string"
+      ? input.subheading.trim().slice(0, 160)
+      : DEFAULT_WORKSHOP_SUBHEADING;
+  const address =
+    typeof input.address === "string" && input.address.trim()
+      ? input.address.trim().slice(0, 200)
+      : DEFAULT_WORKSHOP_ADDRESS;
+  return { name, subheading, address };
+}
+
+export function readStoredBrand(): WorkshopBrand {
+  if (typeof window === "undefined") {
+    return {
+      name: DEFAULT_WORKSHOP_NAME,
+      subheading: DEFAULT_WORKSHOP_SUBHEADING,
+      address: DEFAULT_WORKSHOP_ADDRESS,
+    };
+  }
   try {
-    window.localStorage.setItem(STORAGE_KEYS.phone, phone);
-    broadcastSync("phone");
-    return { ok: true };
+    const raw = window.localStorage.getItem(STORAGE_KEYS.brand);
+    if (!raw) {
+      return {
+        name: DEFAULT_WORKSHOP_NAME,
+        subheading: DEFAULT_WORKSHOP_SUBHEADING,
+        address: DEFAULT_WORKSHOP_ADDRESS,
+      };
+    }
+    return normalizeWorkshopBrand(JSON.parse(raw));
   } catch {
-    return { ok: false, error: "Could not save workshop phone number." };
+    return {
+      name: DEFAULT_WORKSHOP_NAME,
+      subheading: DEFAULT_WORKSHOP_SUBHEADING,
+      address: DEFAULT_WORKSHOP_ADDRESS,
+    };
+  }
+}
+
+export function writeStoredBrand(brand: WorkshopBrand): {
+  ok: boolean;
+  brand?: WorkshopBrand;
+  error?: string;
+} {
+  const normalized = normalizeWorkshopBrand(brand);
+  if (typeof window === "undefined") return { ok: true, brand: normalized };
+  try {
+    window.localStorage.setItem(STORAGE_KEYS.brand, JSON.stringify(normalized));
+    broadcastSync("brand");
+    return { ok: true, brand: normalized };
+  } catch {
+    return { ok: false, error: "Could not save workshop name & subheading." };
   }
 }
 
 export function broadcastSync(
-  kind: "products" | "categories" | "quotes" | "phone"
+  kind: "products" | "categories" | "quotes" | "phone" | "brand"
 ) {
   if (typeof window === "undefined" || typeof BroadcastChannel === "undefined") {
     return;

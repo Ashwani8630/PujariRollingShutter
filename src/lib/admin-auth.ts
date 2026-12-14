@@ -10,12 +10,43 @@ export type { AdminUserRole, PublicAdminUser };
 export const ADMIN_SESSION_COOKIE = "pujari_admin_session";
 export const ADMIN_OTP_COOKIE = "pujari_otp_challenge";
 
-const SESSION_TTL_SECONDS = 60 * 60 * 12; // 12 hours
+const SESSION_TTL_SECONDS = 60 * 60 * 5; // 5 hours (require re-login every 5 hours)
 const SETUP_SESSION_TTL_SECONDS = 60 * 15; // 15 minutes for mandatory 2FA enrollment
-const OTP_TTL_SECONDS = 60 * 5; // 5 minutes
+const OTP_TTL_SECONDS = 60 * 10; // 10 minutes
 const OTP_MAX_VERIFY_ATTEMPTS = 5;
 const TOTP_STEP_SECONDS = 30;
 const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+function getLocalEnvValue(key: string): string {
+  if (!process.env.VERCEL) {
+    try {
+      const envLocalPath = path.join(process.cwd(), ".env.local");
+      if (fs.existsSync(envLocalPath)) {
+        const lines = fs.readFileSync(envLocalPath, "utf8").split(/\r?\n/);
+        const pattern = new RegExp(`^${key}\\s*=\\s*(.+)$`);
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line || line.startsWith("#")) continue;
+          const match = pattern.exec(line);
+          if (match) {
+            return match[1].trim().replace(/^(['"])(.*)\1$/, "$2");
+          }
+        }
+      }
+    } catch {
+      // Fall back to process.env below
+    }
+  }
+  return (process.env[key] || "").trim();
+}
+
+/**
+ * 2FA (TOTP Authenticator) is paused unless ADMIN_2FA_ENABLED="true" is set.
+ * When paused, admin login requires Email OTP only and preserves existing 2FA secrets.
+ */
+export function isTwoFactorAuthEnabled(): boolean {
+  return getLocalEnvValue("ADMIN_2FA_ENABLED") === "true";
+}
 
 const DATA_DIR = process.env.VERCEL
   ? path.join(os.tmpdir(), "pujari-data")
@@ -130,8 +161,16 @@ export function isValidEmail(email: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 }
 
+function getConfiguredAdminEmail(): string {
+  const candidate = normalizeEmail(getLocalEnvValue("ADMIN_EMAIL"));
+  if (isValidEmail(candidate)) {
+    return candidate;
+  }
+  return normalizeEmail(process.env.ADMIN_EMAIL || "");
+}
+
 function seedUsersIfNeeded(): AdminUserRecord[] {
-  const seedEmail = normalizeEmail(process.env.ADMIN_EMAIL || "");
+  const seedEmail = getConfiguredAdminEmail();
   if (!seedEmail || !isValidEmail(seedEmail)) {
     return [];
   }
@@ -154,6 +193,55 @@ function writeAdminUsers(users: AdminUserRecord[]): void {
   fs.writeFileSync(USERS_FILE_PATH, JSON.stringify(payload, null, 2), "utf8");
 }
 
+function syncPrimaryEnvAdmin(users: AdminUserRecord[]): AdminUserRecord[] {
+  const envEmail = getConfiguredAdminEmail();
+  if (!envEmail || !isValidEmail(envEmail)) {
+    const onlyPrimary = users.filter((u) => u.id === "owner-primary");
+    if (onlyPrimary.length !== users.length && onlyPrimary.length > 0) {
+      writeAdminUsers(onlyPrimary);
+      return onlyPrimary;
+    }
+    return users;
+  }
+
+  const today = new Date().toISOString().slice(0, 10);
+  const primary = users.find((u) => u.id === "owner-primary");
+
+  if (!primary) {
+    const created: AdminUserRecord = {
+      id: "owner-primary",
+      name: "Workshop Owner",
+      email: envEmail,
+      role: "owner",
+      totpEnabled: false,
+      createdAt: today,
+    };
+    const nextUsers = [created];
+    writeAdminUsers(nextUsers);
+    return nextUsers;
+  }
+
+  const hasExtraUsers = users.some((u) => u.id !== "owner-primary");
+  if (
+    normalizeEmail(primary.email) !== envEmail ||
+    primary.role !== "owner" ||
+    hasExtraUsers
+  ) {
+    const updatedPrimary: AdminUserRecord = {
+      ...primary,
+      email: envEmail,
+      role: "owner",
+      updatedAt:
+        normalizeEmail(primary.email) !== envEmail ? today : primary.updatedAt,
+    };
+    const nextUsers = [updatedPrimary];
+    writeAdminUsers(nextUsers);
+    return nextUsers;
+  }
+
+  return users;
+}
+
 export function listAdminUsers(): AdminUserRecord[] {
   try {
     if (!fs.existsSync(USERS_FILE_PATH)) {
@@ -164,7 +252,7 @@ export function listAdminUsers(): AdminUserRecord[] {
     if (!Array.isArray(parsed.users) || parsed.users.length === 0) {
       return seedUsersIfNeeded();
     }
-    return parsed.users.filter(
+    const validUsers = parsed.users.filter(
       (u): u is AdminUserRecord =>
         Boolean(u) &&
         typeof u.id === "string" &&
@@ -173,6 +261,10 @@ export function listAdminUsers(): AdminUserRecord[] {
         Boolean(u.email.trim()) &&
         (u.role === "owner" || u.role === "admin" || u.role === "user")
     );
+    if (validUsers.length === 0) {
+      return seedUsersIfNeeded();
+    }
+    return syncPrimaryEnvAdmin(validUsers);
   } catch {
     return seedUsersIfNeeded();
   }
@@ -185,6 +277,7 @@ export function toPublicAdminUser(u: AdminUserRecord): PublicAdminUser {
     email: u.email,
     role: u.role,
     twoFactorEnabled: Boolean(u.totpEnabled && u.totpSecretEncrypted),
+    isEnvControlled: u.id === "owner-primary",
     createdAt: u.createdAt,
     updatedAt: u.updatedAt,
   };
@@ -210,45 +303,12 @@ export function createAdminUser(input: {
 }):
   | { ok: true; user: PublicAdminUser; users: PublicAdminUser[] }
   | { ok: false; error: string; status: number } {
-  const name = input.name.trim();
-  const email = normalizeEmail(input.email);
-
-  if (!name) {
-    return { ok: false, error: "User name is required.", status: 400 };
-  }
-  if (!isValidEmail(email)) {
-    return {
-      ok: false,
-      error: "Please enter a valid email address.",
-      status: 400,
-    };
-  }
-
-  const users = listAdminUsers();
-  const conflict = users.find((u) => normalizeEmail(u.email) === email);
-  if (conflict) {
-    return {
-      ok: false,
-      error: `Email "${email}" is already assigned to ${conflict.name}.`,
-      status: 409,
-    };
-  }
-
-  const newUser: AdminUserRecord = {
-    id: `user-${crypto.randomUUID()}`,
-    name,
-    email,
-    role: input.role,
-    totpEnabled: false,
-    createdAt: new Date().toISOString().slice(0, 10),
-  };
-
-  const next = [...users, newUser];
-  writeAdminUsers(next);
+  void input;
   return {
-    ok: true,
-    user: toPublicAdminUser(newUser),
-    users: next.map(toPublicAdminUser),
+    ok: false,
+    error:
+      "Additional user creation is disabled. Owner login email is controlled directly via ADMIN_EMAIL in .env.local.",
+    status: 403,
   };
 }
 
@@ -281,6 +341,32 @@ export function updateAdminUser(input: {
       ok: false,
       error: "Please enter a valid email address.",
       status: 400,
+    };
+  }
+
+  if (target.id === "owner-primary") {
+    if (
+      (input.email !== undefined && nextEmail !== normalizeEmail(target.email)) ||
+      (input.role !== undefined && nextRole !== "owner")
+    ) {
+      return {
+        ok: false,
+        error:
+          "Primary admin email and role are controlled by ADMIN_EMAIL in .env.local and cannot be changed in the Admin Panel.",
+        status: 403,
+      };
+    }
+  }
+
+  if (
+    target.id === input.actorUserId &&
+    input.email !== undefined &&
+    nextEmail !== normalizeEmail(target.email)
+  ) {
+    return {
+      ok: false,
+      error: "Admins cannot change their own login email from the dashboard.",
+      status: 403,
     };
   }
 
@@ -341,6 +427,14 @@ export function deleteAdminUser(
   const target = users.find((u) => u.id === id);
   if (!target) {
     return { ok: false, error: "User not found.", status: 404 };
+  }
+  if (target.id === "owner-primary") {
+    return {
+      ok: false,
+      error:
+        "Primary admin account is controlled by .env.local and cannot be deleted.",
+      status: 403,
+    };
   }
   if (target.id === actorUserId) {
     return {
@@ -648,11 +742,11 @@ function verifyCookiePayload<T>(token: string | undefined): T | null {
 }
 
 export function isEmailOtpConfigured(): boolean {
-  const hasSmtp = Boolean(
-    process.env.SMTP_USER?.trim() && process.env.SMTP_PASS?.trim()
-  );
-  const hasResend = Boolean(process.env.RESEND_API_KEY?.trim());
-  const hasWebhook = Boolean(process.env.OTP_WEBHOOK_URL?.trim());
+  const effectiveSmtpUser =
+    getLocalEnvValue("SMTP_USER") || getConfiguredAdminEmail();
+  const hasSmtp = Boolean(effectiveSmtpUser && getLocalEnvValue("SMTP_PASS"));
+  const hasResend = Boolean(getLocalEnvValue("RESEND_API_KEY"));
+  const hasWebhook = Boolean(getLocalEnvValue("OTP_WEBHOOK_URL"));
   return hasSmtp || hasResend || hasWebhook;
 }
 
@@ -689,20 +783,24 @@ export async function deliverEmailOtp(input: {
   userName: string;
   otp: string;
 }): Promise<{ delivery: "email" | "webhook" | "server-console" }> {
-  const smtpUser = process.env.SMTP_USER?.trim();
-  let smtpPass = process.env.SMTP_PASS?.trim();
+  const smtpUser =
+    getLocalEnvValue("SMTP_USER") || getConfiguredAdminEmail();
+  let smtpPass = getLocalEnvValue("SMTP_PASS");
   const smtpHost =
-    process.env.SMTP_HOST?.trim() ||
-    (smtpUser?.toLowerCase().endsWith("@gmail.com") ? "smtp.gmail.com" : "");
-  const smtpPort = Number(process.env.SMTP_PORT || 465);
-  const smtpSecure =
-    process.env.SMTP_SECURE !== undefined
-      ? process.env.SMTP_SECURE === "true"
-      : smtpPort === 465;
+    getLocalEnvValue("SMTP_HOST") ||
+    (smtpUser.toLowerCase().endsWith("@gmail.com") ? "smtp.gmail.com" : "");
+  const smtpPort = Number(getLocalEnvValue("SMTP_PORT") || 465);
+  const rawSmtpSecure = getLocalEnvValue("SMTP_SECURE");
+  const smtpSecure = rawSmtpSecure
+    ? rawSmtpSecure === "true"
+    : smtpPort === 465;
   const fromEmail =
-    process.env.OTP_FROM_EMAIL?.trim() ||
+    getLocalEnvValue("OTP_FROM_EMAIL") ||
     smtpUser ||
     "Pujari Rolling Shutter <onboarding@resend.dev>";
+
+  const emailSubject = "Pujari Rolling Shutter — Admin Login OTP";
+  const emailText = `Hello ${input.userName},\n\nYour 6-digit email OTP to sign in to the Pujari Rolling Shutter Admin Panel is: ${input.otp}\n\nThis code expires in 10 minutes. Do not share it with anyone.`;
 
   if (smtpUser && smtpPass && smtpHost) {
     // Google displays 16-char App Passwords in groups of 4 separated by spaces
@@ -725,19 +823,19 @@ export async function deliverEmailOtp(input: {
     await transporter.sendMail({
       from: fromEmail,
       to: input.email,
-      subject: "Pujari Rolling Shutter — Admin Login OTP",
-      text: `Hello ${input.userName},\n\nYour 6-digit email OTP to sign in to the Pujari Rolling Shutter Admin Panel is: ${input.otp}\n\nThis code expires in 5 minutes. Do not share it with anyone.`,
+      subject: emailSubject,
+      text: emailText,
       html: `<div style="font-family:sans-serif;max-width:480px;padding:16px;border:1px solid #d5c3b8;border-radius:6px;">
         <h2 style="margin:0 0 8px;color:#5f3718;">Pujari Rolling Shutter &amp; Labour Works</h2>
         <p style="margin:0 0 12px;color:#1a1c1a;">Hello ${input.userName}, use the 6-digit email verification code below:</p>
         <p style="margin:16px 0;font-size:28px;font-weight:700;letter-spacing:6px;color:#5f3718;font-family:monospace;">${input.otp}</p>
-        <p style="margin:0;font-size:13px;color:#51443c;">This code expires in 5 minutes. If you did not request this, ignore this email.</p>
+        <p style="margin:0;font-size:13px;color:#51443c;">This code expires in 10 minutes. If you did not request this, ignore this email.</p>
       </div>`,
     });
     return { delivery: "email" };
   }
 
-  const resendKey = process.env.RESEND_API_KEY?.trim();
+  const resendKey = getLocalEnvValue("RESEND_API_KEY");
   if (resendKey) {
     const res = await fetch("https://api.resend.com/emails", {
       method: "POST",
@@ -748,8 +846,8 @@ export async function deliverEmailOtp(input: {
       body: JSON.stringify({
         from: fromEmail,
         to: [input.email],
-        subject: "Pujari Rolling Shutter — Admin Login OTP",
-        text: `Hello ${input.userName},\n\nYour 6-digit verification code for Pujari Rolling Shutter Admin Panel is: ${input.otp}\n\nThis code expires in 5 minutes.`,
+        subject: emailSubject,
+        text: emailText,
       }),
     });
     if (res.ok) {
@@ -758,7 +856,7 @@ export async function deliverEmailOtp(input: {
     throw new Error("Failed to send OTP email via Resend.");
   }
 
-  const webhookUrl = process.env.OTP_WEBHOOK_URL?.trim();
+  const webhookUrl = getLocalEnvValue("OTP_WEBHOOK_URL");
   if (webhookUrl) {
     const res = await fetch(webhookUrl, {
       method: "POST",
@@ -768,7 +866,7 @@ export async function deliverEmailOtp(input: {
         channel: "email",
         userName: input.userName,
         otp: input.otp,
-        expiresInMinutes: 5,
+        expiresInMinutes: 10,
       }),
     });
     if (res.ok) {
@@ -778,29 +876,36 @@ export async function deliverEmailOtp(input: {
   }
 
   console.info(
-    `\n============================================================\n[ADMIN LOGIN OTP] Email: ${input.email} (${input.userName})\n[ADMIN LOGIN OTP] Code : ${input.otp}  (valid for 5 minutes)\n============================================================\n`
+    `\n============================================================\n[ADMIN LOGIN OTP] Email: ${input.email} (${input.userName})\n[ADMIN OTP] Code : ${input.otp}  (valid for 10 minutes)\n============================================================\n`
   );
   return { delivery: "server-console" };
 }
 
-export function verifyOtpAndTwoFactor(
-  challengeCookieToken: string | undefined,
-  emailOtpInput: string,
-  twoFactorCodeInput?: string
-):
+type VerifyChallengeResult =
   | {
       ok: true;
-      user: AdminUserRecord;
-      twoFactorVerified: boolean;
+      jti: string;
+      challenge: StoredOtpChallenge;
+      challenges: Record<string, StoredOtpChallenge>;
+      recordFailure: (
+        msg: string,
+        status?: number
+      ) => { ok: false; error: string; status: number };
+      consume: () => void;
     }
-  | { ok: false; error: string; status: number } {
+  | { ok: false; error: string; status: number };
+
+function verifyStoredOtpChallenge(
+  challengeCookieToken: string | undefined,
+  otpInput: string
+): VerifyChallengeResult {
   const decoded = verifyCookiePayload<{ jti?: string; expiresAt?: number }>(
     challengeCookieToken
   );
   if (!decoded?.jti) {
     return {
       ok: false,
-      error: "Email OTP session expired or missing. Please request a new code.",
+      error: "OTP session expired or missing. Please request a new code.",
       status: 400,
     };
   }
@@ -815,7 +920,7 @@ export function verifyOtpAndTwoFactor(
     }
     return {
       ok: false,
-      error: "This Email OTP has expired. Please request a new 6-digit code.",
+      error: "This OTP has expired. Please request a new 6-digit code.",
       status: 401,
     };
   }
@@ -825,26 +930,27 @@ export function verifyOtpAndTwoFactor(
     writeChallenges(challenges);
     return {
       ok: false,
-      error: "Too many incorrect attempts. Please request a new Email OTP.",
+      error: "Too many incorrect attempts. Please request a new OTP.",
       status: 429,
     };
   }
 
-  const cleanOtp = emailOtpInput.replace(/\D/g, "");
+  const cleanOtp = otpInput.replace(/\D/g, "");
   if (cleanOtp.length !== 6) {
     return {
       ok: false,
-      error: "Enter the 6-digit Email OTP code.",
+      error: "Enter the 6-digit OTP code.",
       status: 400,
     };
   }
 
+  const jti = decoded.jti;
   const recordFailure = (msg: string, status = 401) => {
     challenge.attemptsLeft -= 1;
     if (challenge.attemptsLeft <= 0) {
-      delete challenges[decoded.jti!];
+      delete challenges[jti];
     } else {
-      challenges[decoded.jti!] = challenge;
+      challenges[jti] = challenge;
     }
     writeChallenges(challenges);
     return {
@@ -854,21 +960,53 @@ export function verifyOtpAndTwoFactor(
           ? `${msg} (${challenge.attemptsLeft} attempt${
               challenge.attemptsLeft === 1 ? "" : "s"
             } remaining)`
-          : "Maximum verification attempts reached. Request a new Email OTP.",
+          : "Maximum verification attempts reached. Request a new OTP.",
       status: challenge.attemptsLeft > 0 ? status : 429,
     };
   };
 
   const providedHash = hashOtp(challenge.jti, cleanOtp);
   if (!safeEqualStrings(providedHash, challenge.otpHash)) {
-    return recordFailure("Incorrect Email OTP code.");
+    return recordFailure("Incorrect OTP code.");
   }
 
+  return {
+    ok: true,
+    jti,
+    challenge,
+    challenges,
+    recordFailure,
+    consume: () => {
+      delete challenges[jti];
+      writeChallenges(challenges);
+    },
+  };
+}
+
+export function verifyOtpAndTwoFactor(
+  challengeCookieToken: string | undefined,
+  emailOtpInput: string,
+  twoFactorCodeInput?: string
+):
+  | {
+      ok: true;
+      user: AdminUserRecord;
+      twoFactorVerified: boolean;
+    }
+  | { ok: false; error: string; status: number } {
+  const verified = verifyStoredOtpChallenge(
+    challengeCookieToken,
+    emailOtpInput
+  );
+  if (!verified.ok) {
+    return verified;
+  }
+
+  const { challenge, recordFailure, consume } = verified;
   const users = listAdminUsers();
   const user = users.find((u) => u.id === challenge.userId);
   if (!user || !isPrivilegedRole(user.role)) {
-    delete challenges[decoded.jti];
-    writeChallenges(challenges);
+    consume();
     return {
       ok: false,
       error: "Account no longer has Owner or Admin access.",
@@ -876,9 +1014,10 @@ export function verifyOtpAndTwoFactor(
     };
   }
 
-  // Enforce Second Factor (TOTP Authenticator or Backup Recovery Code) if enabled
-  let twoFactorVerified = false;
-  if (user.totpEnabled && user.totpSecretEncrypted) {
+  // Enforce Second Factor (TOTP Authenticator or Backup Recovery Code) only when 2FA is active
+  const twoFactorRequired = isTwoFactorAuthEnabled();
+  let twoFactorVerified = !twoFactorRequired;
+  if (twoFactorRequired && user.totpEnabled && user.totpSecretEncrypted) {
     const rawSecondFactor = (twoFactorCodeInput || "").trim();
     if (!rawSecondFactor) {
       return {
@@ -932,8 +1071,7 @@ export function verifyOtpAndTwoFactor(
   }
 
   // Consume Email OTP only after all checks pass
-  delete challenges[decoded.jti];
-  writeChallenges(challenges);
+  consume();
 
   return {
     ok: true,
@@ -949,12 +1087,15 @@ export function createAdminSessionToken(
   const ttl = twoFactorVerified
     ? SESSION_TTL_SECONDS
     : SETUP_SESSION_TTL_SECONDS;
+  const twoFactorEnabled =
+    isTwoFactorAuthEnabled() &&
+    Boolean(user.totpEnabled && user.totpSecretEncrypted);
   const payload: SessionPayload = {
     userId: user.id,
     name: user.name,
     role: user.role,
     email: normalizeEmail(user.email),
-    twoFactorEnabled: Boolean(user.totpEnabled && user.totpSecretEncrypted),
+    twoFactorEnabled,
     twoFactorVerified,
     exp: Math.floor(Date.now() / 1000) + ttl,
   };
@@ -983,12 +1124,17 @@ export function verifyAdminSessionToken(
     return null;
   }
 
-  const twoFactorEnabled = Boolean(
-    user.totpEnabled && user.totpSecretEncrypted
-  );
+  const twoFactorRequired = isTwoFactorAuthEnabled();
+  const twoFactorEnabled =
+    twoFactorRequired &&
+    Boolean(user.totpEnabled && user.totpSecretEncrypted);
 
   // If 2FA is enabled on the account, any unverified (setup-only) session cookie is invalid
-  if (twoFactorEnabled && decoded.twoFactorVerified !== true) {
+  if (
+    twoFactorRequired &&
+    twoFactorEnabled &&
+    decoded.twoFactorVerified !== true
+  ) {
     return null;
   }
 
@@ -998,7 +1144,9 @@ export function verifyAdminSessionToken(
     role: user.role,
     email: user.email,
     twoFactorEnabled,
-    twoFactorVerified: twoFactorEnabled && decoded.twoFactorVerified === true,
+    twoFactorVerified: twoFactorRequired
+      ? twoFactorEnabled && decoded.twoFactorVerified === true
+      : true,
     exp: decoded.exp,
   };
 }
@@ -1011,7 +1159,13 @@ export async function getAdminSession(): Promise<SessionPayload | null> {
 
 export async function getFullAdminSession(): Promise<SessionPayload | null> {
   const session = await getAdminSession();
-  if (!session || !session.twoFactorEnabled || !session.twoFactorVerified) {
+  if (!session) {
+    return null;
+  }
+  if (
+    isTwoFactorAuthEnabled() &&
+    (!session.twoFactorEnabled || !session.twoFactorVerified)
+  ) {
     return null;
   }
   return session;

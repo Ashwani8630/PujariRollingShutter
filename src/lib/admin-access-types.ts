@@ -6,6 +6,7 @@ export interface PublicAdminUser {
   email: string;
   role: AdminUserRole;
   twoFactorEnabled: boolean;
+  isEnvControlled?: boolean;
   createdAt: string;
   updatedAt?: string;
 }

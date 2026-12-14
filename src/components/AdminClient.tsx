@@ -3,7 +3,7 @@
 import Image from "next/image";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -11,26 +11,19 @@ import {
   Factory,
   FolderKanban,
   LogOut,
-  Mail,
   MessageCircle,
   Package,
   Pencil,
   Phone,
   Plus,
   Search,
-  ShieldCheck,
   Store,
   Trash2,
   TrendingUp,
-  UserPlus,
-  Users,
   X,
 } from "lucide-react";
 import { DrawerDialog } from "./DrawerDialog";
-import type {
-  AdminUserRole,
-  PublicAdminUser,
-} from "@/lib/admin-access-types";
+import type { AdminUserRole } from "@/lib/admin-access-types";
 import { useWorkshopState } from "@/lib/use-workshop-state";
 import {
   buildTelHref,
@@ -42,12 +35,14 @@ import {
   generateUniqueSku,
   getCategoryDefaultImage,
   getCategoryDefaultMounting,
+  normalizePhoneKey,
   parseLeadDays,
   Product,
   ProductStatus,
   QuoteInquiry,
   QuoteStatus,
   slugifyCategory,
+  validateWorkshopPhone,
 } from "@/lib/workshop-store";
 
 const QUOTE_STATUS_OPTIONS: QuoteStatus[] = [
@@ -84,33 +79,81 @@ interface CurrentAdminUserInfo {
 
 export function AdminClient({
   currentUser,
-  initialUsers = [],
+  twoFactorPaused = true,
+  sessionExpiresAt,
 }: {
   currentUser?: CurrentAdminUserInfo;
-  initialUsers?: PublicAdminUser[];
+  twoFactorPaused?: boolean;
+  sessionExpiresAt?: number;
 }) {
   const router = useRouter();
+
+  // Automatically force re-login when the 5-hour session expires (even if the tab stays open)
+  useEffect(() => {
+    if (!sessionExpiresAt) return;
+    const checkExpiry = () => {
+      if (Date.now() >= sessionExpiresAt * 1000) {
+        router.refresh();
+      }
+    };
+    const msUntilExpiry = Math.max(0, sessionExpiresAt * 1000 - Date.now());
+    const timer = window.setTimeout(checkExpiry, msUntilExpiry + 500);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        checkExpiry();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [sessionExpiresAt, router]);
   const {
     products,
     categories,
     quotes,
-    workshopPhone,
+    workshopContacts,
+    workshopName,
+    workshopSubheading,
+    workshopAddress,
     updateProducts,
     updateCategories,
     renameCategoryAndProducts,
     deleteCategoryAndReassign,
     updateQuotes,
-    updateWorkshopPhone,
+    updateWorkshopContacts,
+    updateWorkshopBrand,
   } = useWorkshopState();
 
   const [adminFilter, setAdminFilter] = useState<string>("All");
   const [searchQuery, setSearchQuery] = useState("");
-  const [phoneDraft, setPhoneDraft] = useState<string | null>(null);
+  const [brandNameDraft, setBrandNameDraft] = useState<string | null>(null);
+  const [brandSubDraft, setBrandSubDraft] = useState<string | null>(null);
+  const [brandAddressDraft, setBrandAddressDraft] = useState<string | null>(
+    null
+  );
+  const [phoneNameEntry, setPhoneNameEntry] = useState("");
+  const [phoneEntry, setPhoneEntry] = useState("");
+  const [confirmPhoneEntry, setConfirmPhoneEntry] = useState("");
+  const [editingPhoneIndex, setEditingPhoneIndex] = useState<number | null>(
+    null
+  );
+  const [phoneFormError, setPhoneFormError] = useState<string | null>(null);
   const [signingOut, setSigningOut] = useState(false);
   const [banner, setBanner] = useState<{
     message: string;
     isError?: boolean;
   } | null>(null);
+
+  useEffect(() => {
+    if (!banner) return;
+    const ms = banner.isError ? 7000 : 5000;
+    const timer = window.setTimeout(() => {
+      setBanner(null);
+    }, ms);
+    return () => window.clearTimeout(timer);
+  }, [banner]);
 
   // Product Drawer State
   const [productDrawerOpen, setProductDrawerOpen] = useState(false);
@@ -152,43 +195,18 @@ export function AdminClient({
   const [reassignTargetCategory, setReassignTargetCategory] =
     useState<string>("");
 
-  // Users, Roles & 2FA Security Management (Email-only Admin/Owner Auth)
-  const [users, setUsers] = useState<PublicAdminUser[]>(initialUsers);
-  const [activeUser, setActiveUser] = useState<CurrentAdminUserInfo | undefined>(
-    currentUser
-  );
-  const [newUserName, setNewUserName] = useState("");
-  const [newUserEmail, setNewUserEmail] = useState("");
-  const [newUserRole, setNewUserRole] = useState<AdminUserRole>("user");
-  const [creatingUser, setCreatingUser] = useState(false);
-  const [updatingUserId, setUpdatingUserId] = useState<string | null>(null);
-
-  // Backup recovery code regeneration
-  const [regenTotpInput, setRegenTotpInput] = useState("");
-  const [regenLoading, setRegenLoading] = useState(false);
-  const [regeneratedCodes, setRegeneratedCodes] = useState<string[] | null>(null);
-
-  // Edit User / Change Admin Email Drawer
-  const [editingUser, setEditingUser] = useState<PublicAdminUser | null>(null);
-  const [editUserName, setEditUserName] = useState("");
-  const [editUserEmail, setEditUserEmail] = useState("");
-  const [editUserRole, setEditUserRole] = useState<AdminUserRole>("admin");
-  const [savingUserEdit, setSavingUserEdit] = useState(false);
-
+  const phoneNameFieldId = useId();
   const phoneFieldId = useId();
-  const newUserNameId = useId();
-  const newUserRoleId = useId();
-  const newUserEmailId = useId();
-  const regenTotpId = useId();
+  const confirmPhoneFieldId = useId();
+  const brandNameFieldId = useId();
+  const brandSubFieldId = useId();
+  const brandAddressFieldId = useId();
   const searchFieldId = useId();
   const tableCaptionId = useId();
   const productDrawerHeadingId = useId();
   const categoryDrawerHeadingId = useId();
-  const editUserDrawerHeadingId = useId();
   const deleteProductModalHeadingId = useId();
   const deleteCategoryModalHeadingId = useId();
-
-  const phoneInput = phoneDraft ?? workshopPhone;
 
   const resolvedAdminFilter = useMemo(() => {
     if (adminFilter === "All") return "All";
@@ -350,6 +368,9 @@ export function AdminClient({
     try {
       const compressed = await compressImageFile(file);
       setFormImagePreview(compressed);
+      setBanner({
+        message: "Product photo ready. Click Save Product to apply.",
+      });
     } catch (err) {
       setBanner({
         message:
@@ -608,262 +629,210 @@ export function AdminClient({
     });
   }
 
-  async function handleCreateUser(e: React.FormEvent<HTMLFormElement>) {
+  function handlePhoneSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (!newUserName.trim()) {
-      setBanner({ message: "Enter a name for the new user.", isError: true });
-      return;
-    }
-    if (!newUserEmail.trim() || !newUserEmail.includes("@")) {
-      setBanner({
-        message: "Enter a valid email address for the new user.",
-        isError: true,
-      });
-      return;
-    }
+    setPhoneFormError(null);
 
-    setCreatingUser(true);
-    try {
-      const res = await fetch("/api/admin/users", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: newUserName.trim(),
-          email: newUserEmail.trim(),
-          role: newUserRole,
-        }),
-      });
-      const data = (await res.json()) as {
-        ok: boolean;
-        error?: string;
-        users?: PublicAdminUser[];
-        user?: PublicAdminUser;
-      };
-      if (!res.ok || !data.ok) {
-        setBanner({
-          message: data.error || "Could not create user.",
-          isError: true,
-        });
-        return;
-      }
-      if (Array.isArray(data.users)) {
-        setUsers(data.users);
-      }
-      setNewUserName("");
-      setNewUserEmail("");
-      setNewUserRole("user");
-      setBanner({
-        message: `Created user "${data.user?.name}" (${data.user?.role.toUpperCase()}).`,
-      });
-    } catch {
-      setBanner({
-        message: "Network error while creating user.",
-        isError: true,
-      });
-    } finally {
-      setCreatingUser(false);
-    }
-  }
+    const contactName = phoneNameEntry.trim().slice(0, 60);
+    const first = phoneEntry.trim();
+    const second = confirmPhoneEntry.trim();
 
-  function openEditUserDrawer(user: PublicAdminUser) {
-    setEditingUser(user);
-    setEditUserName(user.name);
-    setEditUserEmail(user.email || "");
-    setEditUserRole(user.role);
-  }
-
-  async function handleSaveUserEdit(e: React.FormEvent<HTMLFormElement>) {
-    e.preventDefault();
-    if (!editingUser) return;
-
-    setSavingUserEdit(true);
-    try {
-      const res = await fetch("/api/admin/users", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          id: editingUser.id,
-          name: editUserName.trim(),
-          email: editUserEmail.trim(),
-          role: editUserRole,
-        }),
-      });
-      const data = (await res.json()) as {
-        ok: boolean;
-        error?: string;
-        user?: PublicAdminUser;
-        users?: PublicAdminUser[];
-      };
-      if (!res.ok || !data.ok) {
-        setBanner({
-          message: data.error || "Failed to update user details.",
-          isError: true,
-        });
-        return;
-      }
-      if (Array.isArray(data.users)) {
-        setUsers(data.users);
-      }
-      if (data.user && activeUser && data.user.id === activeUser.id) {
-        setActiveUser({
-          id: data.user.id,
-          name: data.user.name,
-          role: data.user.role,
-          email: data.user.email,
-          twoFactorEnabled: data.user.twoFactorEnabled,
-        });
-      }
-      setEditingUser(null);
-      setBanner({
-        message: `Updated "${data.user?.name}" (${data.user?.email}).`,
-      });
-    } catch {
-      setBanner({
-        message: "Network error while updating user.",
-        isError: true,
-      });
-    } finally {
-      setSavingUserEdit(false);
-    }
-  }
-
-  async function handleRoleChange(user: PublicAdminUser, nextRole: AdminUserRole) {
-    if (nextRole === user.role) return;
-    setUpdatingUserId(user.id);
-    try {
-      const res = await fetch("/api/admin/users", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: user.id, role: nextRole }),
-      });
-      const data = (await res.json()) as {
-        ok: boolean;
-        error?: string;
-        users?: PublicAdminUser[];
-      };
-      if (!res.ok || !data.ok) {
-        setBanner({
-          message: data.error || "Could not change user role.",
-          isError: true,
-        });
-        return;
-      }
-      if (Array.isArray(data.users)) {
-        setUsers(data.users);
-      }
-      setBanner({
-        message: `Updated "${user.name}" role to ${nextRole.toUpperCase()}.`,
-      });
-    } catch {
-      setBanner({
-        message: "Network error while changing user role.",
-        isError: true,
-      });
-    } finally {
-      setUpdatingUserId(null);
-    }
-  }
-
-  async function handleDeleteUser(user: PublicAdminUser) {
-    setUpdatingUserId(user.id);
-    try {
-      const res = await fetch(
-        `/api/admin/users?id=${encodeURIComponent(user.id)}`,
-        { method: "DELETE" }
+    const phoneCheck = validateWorkshopPhone(first);
+    if (!phoneCheck.valid) {
+      setPhoneFormError(
+        phoneCheck.error || "Please enter a valid mobile number (at least 10 digits)."
       );
-      const data = (await res.json()) as {
-        ok: boolean;
-        error?: string;
-        users?: PublicAdminUser[];
-      };
-      if (!res.ok || !data.ok) {
-        setBanner({
-          message: data.error || "Could not remove user.",
-          isError: true,
-        });
-        return;
-      }
-      if (Array.isArray(data.users)) {
-        setUsers(data.users);
-      }
-      setBanner({ message: `Removed user "${user.name}".` });
-    } catch {
-      setBanner({
-        message: "Network error while removing user.",
-        isError: true,
-      });
-    } finally {
-      setUpdatingUserId(null);
-    }
-  }
-
-  async function handleRegenerateRecoveryCodes(
-    e: React.FormEvent<HTMLFormElement>
-  ) {
-    e.preventDefault();
-    const clean = regenTotpInput.replace(/\D/g, "");
-    if (clean.length !== 6) {
-      setBanner({
-        message: "Enter your current 6-digit Authenticator app code.",
-        isError: true,
-      });
       return;
     }
 
-    setRegenLoading(true);
-    try {
-      const res = await fetch("/api/admin/2fa/recovery", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ totpCode: clean }),
-      });
-      const data = (await res.json()) as {
-        ok: boolean;
-        error?: string;
-        recoveryCodes?: string[];
-      };
-      if (!res.ok || !data.ok || !data.recoveryCodes) {
-        setBanner({
-          message: data.error || "Could not regenerate backup codes.",
-          isError: true,
-        });
-        return;
-      }
-      setRegenTotpInput("");
-      setRegeneratedCodes(data.recoveryCodes);
-      setBanner({
-        message: "Generated fresh 2FA backup recovery codes. Previous backup codes are now invalid.",
-      });
-    } catch {
-      setBanner({
-        message: "Network error while regenerating backup codes.",
-        isError: true,
-      });
-    } finally {
-      setRegenLoading(false);
-    }
-  }
-
-  function handlePhoneSave(e: React.FormEvent<HTMLFormElement>) {
-    e.preventDefault();
-    if (phoneInput.replace(/\D/g, "").length < 7) {
-      setBanner({
-        message: "Please enter a valid workshop phone number (min 7 digits).",
-        isError: true,
-      });
+    if (!second) {
+      setPhoneFormError(
+        "Please enter the mobile number a second time to confirm."
+      );
       return;
     }
-    const res = updateWorkshopPhone(phoneInput);
+
+    if (normalizePhoneKey(first) !== normalizePhoneKey(second)) {
+      setPhoneFormError(
+        "Declined: both entered phone numbers do not match. Please enter the exact same number twice."
+      );
+      return;
+    }
+
+    const candidateKey = normalizePhoneKey(first);
+    const duplicateIdx = workshopContacts.findIndex(
+      (c, idx) =>
+        idx !== editingPhoneIndex && normalizePhoneKey(c.phone) === candidateKey
+    );
+    if (duplicateIdx !== -1) {
+      setPhoneFormError(
+        `Number "${first}" is already in the workshop contact list.`
+      );
+      return;
+    }
+
+    const entry = contactName ? { name: contactName, phone: first } : { phone: first };
+    const nextContacts =
+      editingPhoneIndex !== null
+        ? workshopContacts.map((c, idx) =>
+            idx === editingPhoneIndex ? entry : c
+          )
+        : [...workshopContacts, entry];
+
+    const res = updateWorkshopContacts(nextContacts);
+    if (!res.ok) {
+      setPhoneFormError(res.error || "Could not save workshop phone number.");
+      return;
+    }
+
+    const wasEdit = editingPhoneIndex !== null;
+    setPhoneNameEntry("");
+    setPhoneEntry("");
+    setConfirmPhoneEntry("");
+    setEditingPhoneIndex(null);
+    setPhoneFormError(null);
+    const displayLabel = contactName ? `${contactName} (${first})` : first;
+    setBanner({
+      message: wasEdit
+        ? `Updated workshop contact to ${displayLabel}.`
+        : `Added workshop contact ${displayLabel}.`,
+    });
+  }
+
+  function startEditPhone(index: number) {
+    const target = workshopContacts[index];
+    setEditingPhoneIndex(index);
+    setPhoneNameEntry(target?.name || "");
+    setPhoneEntry(target?.phone || "");
+    setConfirmPhoneEntry("");
+    setPhoneFormError(null);
+  }
+
+  function cancelEditPhone() {
+    setEditingPhoneIndex(null);
+    setPhoneNameEntry("");
+    setPhoneEntry("");
+    setConfirmPhoneEntry("");
+    setPhoneFormError(null);
+  }
+
+  function handleMakePrimaryPhone(index: number) {
+    if (index <= 0 || index >= workshopContacts.length) return;
+    const chosen = workshopContacts[index];
+    const reordered = [
+      chosen,
+      ...workshopContacts.filter((_, idx) => idx !== index),
+    ];
+    const res = updateWorkshopContacts(reordered);
     if (!res.ok) {
       setBanner({
-        message: res.error || "Could not update number.",
+        message: res.error || "Could not reorder phone numbers.",
         isError: true,
       });
       return;
     }
-    setPhoneDraft(null);
+    cancelEditPhone();
     setBanner({
-      message: `Workshop mobile number updated to ${phoneInput.trim()}.`,
+      message: `${chosen.name ? `${chosen.name} (${chosen.phone})` : chosen.phone} is now the primary workshop number.`,
+    });
+  }
+
+  function handleRemovePhone(index: number) {
+    if (workshopContacts.length <= 1) {
+      setBanner({
+        message: "At least 1 workshop phone number must remain.",
+        isError: true,
+      });
+      return;
+    }
+    const target = workshopContacts[index];
+    const nextContacts = workshopContacts.filter((_, idx) => idx !== index);
+    const res = updateWorkshopContacts(nextContacts);
+    if (!res.ok) {
+      setBanner({
+        message: res.error || "Could not remove phone number.",
+        isError: true,
+      });
+      return;
+    }
+    if (editingPhoneIndex === index) {
+      cancelEditPhone();
+    } else if (editingPhoneIndex !== null && editingPhoneIndex > index) {
+      setEditingPhoneIndex(editingPhoneIndex - 1);
+    }
+    setBanner({
+      message: `Removed ${target.name ? `${target.name} (${target.phone})` : target.phone} from workshop contact numbers.`,
+    });
+  }
+
+  function handlePhoneBlockPaste(
+    e: React.ClipboardEvent<HTMLInputElement> | React.DragEvent<HTMLInputElement>
+  ) {
+    e.preventDefault();
+    setPhoneFormError(
+      "Can't paste number! Please type the mobile number manually in both fields."
+    );
+  }
+
+  function handlePhoneBeforeInput(e: React.FormEvent<HTMLInputElement>) {
+    const native = e.nativeEvent as InputEvent | undefined;
+    const inputType = native?.inputType || "";
+    if (
+      inputType === "insertFromPaste" ||
+      inputType === "insertFromPasteAsQuotation" ||
+      inputType === "insertFromDrop"
+    ) {
+      e.preventDefault();
+      setPhoneFormError(
+        "Can't paste number! Please type the mobile number manually in both fields."
+      );
+    }
+  }
+
+  const brandNameInput = brandNameDraft ?? workshopName;
+  const brandSubInput = brandSubDraft ?? workshopSubheading;
+  const brandAddressInput = brandAddressDraft ?? workshopAddress;
+
+  function handleBrandSave(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (!brandNameInput.trim()) {
+      setBanner({
+        message: "Workshop name cannot be empty.",
+        isError: true,
+      });
+      return;
+    }
+    if (!brandAddressInput.trim()) {
+      setBanner({
+        message: "Shop address cannot be empty.",
+        isError: true,
+      });
+      return;
+    }
+    const res = updateWorkshopBrand({
+      name: brandNameInput,
+      subheading: brandSubInput,
+      address: brandAddressInput,
+    });
+    if (!res.ok) {
+      setBanner({
+        message: res.error || "Could not update workshop details.",
+        isError: true,
+      });
+      return;
+    }
+    setBrandNameDraft(null);
+    setBrandSubDraft(null);
+    setBrandAddressDraft(null);
+    setBanner({
+      message: "Updated workshop name, navbar subheading, and shop address.",
+    });
+  }
+
+  function handleResetSubheadingToCategories() {
+    setBrandSubDraft(categories.map((c) => c.pluralLabel).join(" · "));
+    setBanner({
+      message: "Subheading populated from category names. Click Save Details to apply.",
     });
   }
 
@@ -875,39 +844,41 @@ export function AdminClient({
     <div className="min-h-screen flex flex-col bg-light-surface text-light-on-surface">
       {/* Top Admin Bar */}
       <header className="md:sticky md:top-0 z-30 border-b border-light-outline-variant bg-light-surface">
-        <div className="max-w-7xl mx-auto px-gutter-md md:px-page-margin py-gutter-sm md:py-gutter-md flex flex-col md:flex-row md:items-center justify-between gap-gutter-sm md:gap-gutter-md">
-          <div className="flex items-center gap-gutter-sm min-w-0">
+        <div className="max-w-7xl mx-auto px-gutter-md md:px-page-margin py-gutter-sm md:py-gutter-md flex flex-col md:flex-row md:items-center justify-between gap-gutter-sm">
+          <div className="flex items-center gap-gutter-sm min-w-0 flex-1">
             <div className="w-9 h-9 rounded-sm bg-light-primary text-light-on-primary flex items-center justify-center font-headline text-title-md shrink-0">
-              PR
+              {deriveSkuPrefix(workshopName)}
             </div>
             <div className="flex flex-col min-w-0">
-              <div className="flex flex-wrap items-center gap-gutter-xs sm:gap-gutter-sm">
+              <div className="flex items-center gap-gutter-xs sm:gap-gutter-sm min-w-0">
                 <h1 className="font-headline text-title-md text-light-on-surface truncate">
-                  Pujari Rolling Shutter
+                  {workshopName}
                 </h1>
                 <span className="px-gutter-sm py-0.5 rounded-sm bg-light-surface-variant text-light-on-surface-variant font-mono text-mono-sm shrink-0">
-                  {activeUser?.role ? activeUser.role.toUpperCase() : "ADMIN"} · 2FA
+                  {currentUser?.role ? currentUser.role.toUpperCase() : "ADMIN"}
+                  {twoFactorPaused ? " · OTP" : " · 2FA"}
                 </span>
-                {activeUser && (
-                  <span className="font-mono text-mono-sm text-light-secondary truncate max-w-[180px] sm:max-w-none">
-                    {activeUser.name} · {activeUser.email}
+              </div>
+              <div className="flex items-center gap-gutter-sm min-w-0">
+                {currentUser && (
+                  <span className="font-mono text-mono-sm text-light-secondary truncate">
+                    {currentUser.name} · {currentUser.email}
                   </span>
                 )}
+                <span className="hidden lg:inline font-mono text-mono-sm text-light-on-surface-variant truncate">
+                  · Catalog · Categories · Inquiries
+                </span>
               </div>
-              <span className="hidden sm:block font-mono text-mono-sm text-light-on-surface-variant">
-                Catalog Registry · Category Manager · Users &amp; Roles ·
-                Inquiry Queue
-              </span>
             </div>
           </div>
 
           <nav
             aria-label="Admin actions"
-            className="grid grid-cols-3 sm:flex sm:flex-wrap items-center gap-gutter-xs sm:gap-gutter-sm"
+            className="flex items-center justify-between md:justify-end gap-gutter-xs sm:gap-gutter-sm shrink-0 flex-nowrap"
           >
             <Link
               href="/"
-              className="min-h-[44px] inline-flex items-center justify-center gap-gutter-xs px-gutter-sm sm:px-gutter-md py-gutter-xs rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-on-surface hover:bg-light-surface-container-low transition-colors duration-120 ease-state-change"
+              className="min-h-[42px] inline-flex items-center justify-center gap-gutter-xs px-gutter-sm sm:px-gutter-md py-gutter-xs rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-on-surface hover:bg-light-surface-container-low transition-colors duration-120 ease-state-change whitespace-nowrap shrink-0"
             >
               <Store
                 className="w-4 h-4 text-light-primary shrink-0"
@@ -915,14 +886,15 @@ export function AdminClient({
               />
               <span className="font-label text-label-md">
                 <span className="sm:hidden">Catalog</span>
-                <span className="hidden sm:inline">View Customer Catalog</span>
+                <span className="hidden sm:inline xl:hidden">View Catalog</span>
+                <span className="hidden xl:inline">View Customer Catalog</span>
               </span>
             </Link>
 
             <button
               type="button"
               onClick={openNewProductDrawer}
-              className="min-h-[44px] inline-flex items-center justify-center gap-gutter-xs px-gutter-sm sm:px-gutter-md py-gutter-xs rounded-sm bg-light-primary text-light-on-primary hover:bg-light-primary-container focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-light-primary transition-colors duration-120 ease-state-change"
+              className="min-h-[42px] inline-flex items-center justify-center gap-gutter-xs px-gutter-sm sm:px-gutter-md py-gutter-xs rounded-sm bg-light-primary text-light-on-primary hover:bg-light-primary-container focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-light-primary transition-colors duration-120 ease-state-change whitespace-nowrap shrink-0"
             >
               <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
               <span className="font-label text-label-md sm:text-label-lg">
@@ -935,7 +907,7 @@ export function AdminClient({
               type="button"
               onClick={handleSignOut}
               disabled={signingOut}
-              className="min-h-[44px] inline-flex items-center justify-center gap-gutter-xs px-gutter-sm sm:px-gutter-md py-gutter-xs rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-error hover:bg-light-error-container transition-colors duration-120 ease-state-change disabled:opacity-60"
+              className="min-h-[42px] inline-flex items-center justify-center gap-gutter-xs px-gutter-sm sm:px-gutter-md py-gutter-xs rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-error hover:bg-light-error-container transition-colors duration-120 ease-state-change disabled:opacity-60 whitespace-nowrap shrink-0"
             >
               <LogOut className="w-4 h-4 shrink-0" aria-hidden="true" />
               <span className="font-label text-label-md">
@@ -958,7 +930,6 @@ export function AdminClient({
             { href: "#categories", label: "Categories" },
             { href: "#products", label: "Products" },
             { href: "#inquiries", label: "Inquiries" },
-            { href: "#access", label: "Users & Roles" },
           ].map((item) => (
             <a
               key={item.href}
@@ -973,81 +944,341 @@ export function AdminClient({
 
       {/* Main Admin Workspace */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-gutter-md md:px-page-margin py-gutter-lg md:py-gutter-xl flex flex-col gap-gutter-lg md:gap-gutter-xl">
-        {/* Feedback Banner */}
-        {banner && (
-          <div
-            role="status"
-            aria-live="polite"
-            className={`rounded-md border px-gutter-lg py-gutter-md flex items-center justify-between gap-gutter-md ${banner.isError
-                ? "border-light-error bg-light-error-container text-light-on-error-container"
-                : "border-light-secondary bg-light-secondary-container text-light-on-secondary-container"
-              }`}
-          >
-            <div className="flex items-center gap-gutter-sm">
-              {banner.isError ? (
-                <AlertTriangle className="w-5 h-5 shrink-0" aria-hidden="true" />
-              ) : (
-                <CheckCircle2 className="w-5 h-5 shrink-0" aria-hidden="true" />
-              )}
-              <span className="font-body text-body-md">{banner.message}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setBanner(null)}
-              aria-label="Dismiss message"
-              className="p-gutter-xs rounded-sm hover:bg-light-surface-container-lowest"
-            >
-              <X className="w-4 h-4" aria-hidden="true" />
-            </button>
-          </div>
-        )}
-
-        {/* Workshop Mobile & WhatsApp Number Settings */}
+        {/* Workshop Brand & Navbar Subheading Settings */}
         <section
-          aria-labelledby="workshop-contact-heading"
-          className="rounded-md border border-light-outline-variant bg-light-surface-container-lowest p-gutter-lg flex flex-col md:flex-row md:items-center justify-between gap-gutter-md"
+          aria-labelledby="workshop-brand-heading"
+          className="rounded-md border border-light-outline-variant bg-light-surface-container-lowest p-gutter-lg flex flex-col gap-gutter-md"
         >
           <div className="flex items-center gap-gutter-md">
-            <div className="w-10 h-10 rounded-sm bg-light-secondary-container text-light-on-secondary-container flex items-center justify-center shrink-0">
-              <Phone className="w-5 h-5" aria-hidden="true" />
+            <div className="w-10 h-10 rounded-sm bg-light-primary text-light-on-primary flex items-center justify-center font-headline text-title-md shrink-0">
+              {deriveSkuPrefix(brandNameInput)}
             </div>
             <div className="flex flex-col gap-gutter-xs">
               <h2
-                id="workshop-contact-heading"
+                id="workshop-brand-heading"
                 className="font-title text-title-md text-light-on-surface"
               >
-                Workshop Mobile &amp; WhatsApp Number
+                Workshop Name, Subheading &amp; Shop Address
               </h2>
               <p className="font-body text-body-sm text-light-on-surface-variant">
-                Synced live to the customer site header, footer, and WhatsApp
-                Shop button.
+                Customize the main workshop title, navbar subheading, and shop
+                address shown to customers.
               </p>
             </div>
           </div>
 
           <form
-            onSubmit={handlePhoneSave}
-            className="flex flex-col sm:flex-row sm:items-center gap-gutter-sm w-full md:w-auto"
+            onSubmit={handleBrandSave}
+            className="grid grid-cols-1 md:grid-cols-12 gap-gutter-sm items-end"
           >
-            <label htmlFor={phoneFieldId} className="visually-hidden">
-              Workshop mobile number
-            </label>
-            <input
-              id={phoneFieldId}
-              type="tel"
-              inputMode="tel"
-              required
-              value={phoneInput}
-              onChange={(e) => setPhoneDraft(e.target.value)}
-              placeholder="+91 8851610439"
-              className="w-full sm:w-56 min-h-[44px] px-gutter-md py-gutter-sm rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-on-surface font-mono text-[16px] sm:text-mono-md focus:border-light-primary focus:outline-none focus:ring-1 focus:ring-light-primary"
-            />
+            <div className="md:col-span-6 flex flex-col gap-gutter-xs">
+              <label
+                htmlFor={brandNameFieldId}
+                className="font-label text-label-sm text-light-on-surface-variant"
+              >
+                Workshop Name *
+              </label>
+              <input
+                id={brandNameFieldId}
+                type="text"
+                required
+                maxLength={100}
+                value={brandNameInput}
+                onChange={(e) => setBrandNameDraft(e.target.value)}
+                placeholder="Pujari Rolling Shutter & Labour Works"
+                className="w-full min-h-[44px] px-gutter-md py-gutter-sm rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-on-surface font-body text-[16px] sm:text-body-md focus:border-light-primary focus:outline-none focus:ring-1 focus:ring-light-primary"
+              />
+            </div>
+
+            <div className="md:col-span-6 flex flex-col gap-gutter-xs">
+              <label
+                htmlFor={brandSubFieldId}
+                className="font-label text-label-sm text-light-on-surface-variant"
+              >
+                Subheading (under workshop name)
+              </label>
+              <input
+                id={brandSubFieldId}
+                type="text"
+                maxLength={160}
+                value={brandSubInput}
+                onChange={(e) => setBrandSubDraft(e.target.value)}
+                placeholder="Wall Gates · Rolling Shutters · Steel Windows · Light Vents"
+                className="w-full min-h-[44px] px-gutter-md py-gutter-sm rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-on-surface font-mono text-[14px] sm:text-mono-sm focus:border-light-primary focus:outline-none focus:ring-1 focus:ring-light-primary"
+              />
+            </div>
+
+            <div className="md:col-span-10 flex flex-col gap-gutter-xs">
+              <label
+                htmlFor={brandAddressFieldId}
+                className="font-label text-label-sm text-light-on-surface-variant"
+              >
+                Shop Address &amp; Hours *
+              </label>
+              <input
+                id={brandAddressFieldId}
+                type="text"
+                required
+                maxLength={200}
+                value={brandAddressInput}
+                onChange={(e) => setBrandAddressDraft(e.target.value)}
+                placeholder="Unit 14, Foundry Industrial Yard · Mon–Sat 8:00 AM – 6:00 PM"
+                className="w-full min-h-[44px] px-gutter-md py-gutter-sm rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-on-surface font-body text-[16px] sm:text-body-md focus:border-light-primary focus:outline-none focus:ring-1 focus:ring-light-primary"
+              />
+            </div>
+
+            <div className="md:col-span-2 flex flex-wrap md:flex-nowrap items-center gap-gutter-xs">
+              <button
+                type="submit"
+                disabled={
+                  brandNameInput.trim() === workshopName &&
+                  brandSubInput.trim() === workshopSubheading &&
+                  brandAddressInput.trim() === workshopAddress
+                }
+                className="w-full min-h-[44px] px-gutter-md py-gutter-sm rounded-sm bg-light-primary text-light-on-primary hover:bg-light-primary-container font-label text-label-lg transition-colors duration-120 ease-state-change disabled:opacity-55 whitespace-nowrap"
+              >
+                Save Details
+              </button>
+            </div>
+          </form>
+
+          <div className="flex flex-wrap items-center justify-between gap-gutter-xs">
+            <span className="font-mono text-mono-sm text-light-on-surface-variant">
+              Preview: {brandNameInput.trim() || "Workshop Name"}
+              {brandSubInput.trim() ? ` — ${brandSubInput.trim()}` : ""}
+            </span>
             <button
-              type="submit"
-              className="w-full sm:w-auto min-h-[44px] px-gutter-lg py-gutter-sm rounded-sm bg-light-secondary text-light-on-secondary hover:opacity-90 font-label text-label-lg transition-opacity duration-120 ease-state-change"
+              type="button"
+              onClick={handleResetSubheadingToCategories}
+              className="font-label text-label-sm text-light-secondary hover:underline"
             >
-              Update Number
+              Use category names as subheading
             </button>
+          </div>
+        </section>
+
+        {/* Workshop Mobile & WhatsApp Numbers Settings */}
+        <section
+          aria-labelledby="workshop-contact-heading"
+          className="rounded-md border border-light-outline-variant bg-light-surface-container-lowest p-gutter-lg flex flex-col gap-gutter-lg"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-gutter-md">
+            <div className="flex items-center gap-gutter-md">
+              <div className="w-10 h-10 rounded-sm bg-light-secondary-container text-light-on-secondary-container flex items-center justify-center shrink-0">
+                <Phone className="w-5 h-5" aria-hidden="true" />
+              </div>
+              <div className="flex flex-col gap-gutter-xs">
+                <h2
+                  id="workshop-contact-heading"
+                  className="font-title text-title-md text-light-on-surface"
+                >
+                  Workshop Mobile &amp; WhatsApp Numbers
+                </h2>
+                <p className="font-body text-body-sm text-light-on-surface-variant">
+                  All listed numbers appear on the customer catalog. Enter a
+                  valid mobile number (at least 10 digits) twice to confirm
+                  before adding or updating.
+                </p>
+              </div>
+            </div>
+            <span className="font-mono text-mono-sm text-light-on-surface-variant tabular-nums shrink-0">
+              {workshopContacts.length}{" "}
+              {workshopContacts.length === 1
+                ? "number active"
+                : "numbers active"}
+            </span>
+          </div>
+
+          {/* Saved Numbers List */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-gutter-sm">
+            {workshopContacts.map((contact, idx) => (
+              <div
+                key={`${contact.phone}-${idx}`}
+                className="rounded-sm border border-light-outline-variant bg-light-surface-container-low px-gutter-md py-gutter-sm flex flex-wrap items-center justify-between gap-gutter-sm"
+              >
+                <div className="flex items-center gap-gutter-xs min-w-0 flex-wrap">
+                  <Phone
+                    className="w-4 h-4 text-light-primary shrink-0"
+                    aria-hidden="true"
+                  />
+                  {contact.name && (
+                    <span className="font-label text-label-md text-light-on-surface truncate">
+                      {contact.name} ·
+                    </span>
+                  )}
+                  <span className="font-mono text-mono-md text-light-on-surface tabular-nums truncate">
+                    {contact.phone}
+                  </span>
+                  {idx === 0 && (
+                    <span className="px-gutter-xs py-0.5 rounded-sm bg-light-secondary-container text-light-on-secondary-container font-mono text-mono-sm shrink-0">
+                      Primary
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-gutter-xs">
+                  {idx > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => handleMakePrimaryPhone(idx)}
+                      className="min-h-[34px] px-gutter-sm py-1 rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-on-surface hover:bg-light-surface-container font-label text-label-sm"
+                    >
+                      Make Primary
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => startEditPhone(idx)}
+                    className="min-h-[34px] inline-flex items-center gap-1 px-gutter-sm py-1 rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-on-surface hover:bg-light-surface-container font-label text-label-sm"
+                  >
+                    <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                    Edit
+                  </button>
+                  <button
+                    type="button"
+                    disabled={workshopContacts.length <= 1}
+                    onClick={() => handleRemovePhone(idx)}
+                    aria-label={`Remove phone number ${contact.phone}`}
+                    className="min-h-[34px] inline-flex items-center gap-1 px-gutter-sm py-1 rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-error hover:bg-light-error-container font-label text-label-sm disabled:opacity-45"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    Remove
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* Add / Update Number Form (Enter 2 times to verify) */}
+          <form
+            onSubmit={handlePhoneSubmit}
+            className="rounded-md border border-light-outline-variant bg-light-surface-container-low p-gutter-md flex flex-col gap-gutter-sm"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-gutter-xs">
+              <span className="font-label text-label-md text-light-on-surface">
+                {editingPhoneIndex !== null
+                  ? `Update Number #${editingPhoneIndex + 1} (${workshopContacts[editingPhoneIndex]?.phone})`
+                  : "Add Another Mobile / WhatsApp Number"}
+              </span>
+              {phoneEntry.trim() && confirmPhoneEntry.trim() && (
+                <span
+                  className={`font-mono text-mono-sm ${normalizePhoneKey(phoneEntry) ===
+                      normalizePhoneKey(confirmPhoneEntry)
+                      ? "text-light-secondary"
+                      : "text-light-error"
+                    }`}
+                >
+                  {normalizePhoneKey(phoneEntry) ===
+                    normalizePhoneKey(confirmPhoneEntry)
+                    ? "Numbers match"
+                    : "Numbers do not match"}
+                </span>
+              )}
+            </div>
+
+            {phoneFormError && (
+              <div
+                role="alert"
+                className="rounded-sm border border-light-error bg-light-error-container text-light-on-error-container px-gutter-md py-gutter-xs flex items-center gap-gutter-xs font-body text-body-sm"
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span>{phoneFormError}</span>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 md:grid-cols-12 gap-gutter-sm items-end">
+              <div className="md:col-span-3 flex flex-col gap-gutter-xs">
+                <label
+                  htmlFor={phoneNameFieldId}
+                  className="font-label text-label-sm text-light-on-surface-variant"
+                >
+                  Applicant / Person Name (Optional)
+                </label>
+                <input
+                  id={phoneNameFieldId}
+                  type="text"
+                  maxLength={60}
+                  value={phoneNameEntry}
+                  onChange={(e) => {
+                    setPhoneNameEntry(e.target.value);
+                    setPhoneFormError(null);
+                  }}
+                  placeholder="e.g. Rajesh Pujari"
+                  className="w-full min-h-[44px] px-gutter-md py-gutter-sm rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-on-surface font-body text-[16px] sm:text-body-md focus:border-light-primary focus:outline-none focus:ring-1 focus:ring-light-primary"
+                />
+              </div>
+
+              <div className="md:col-span-3 flex flex-col gap-gutter-xs">
+                <label
+                  htmlFor={phoneFieldId}
+                  className="font-label text-label-sm text-light-on-surface-variant"
+                >
+                  1. Enter Mobile Number *
+                </label>
+                <input
+                  id={phoneFieldId}
+                  type="tel"
+                  inputMode="tel"
+                  autoComplete="off"
+                  required
+                  value={phoneEntry}
+                  onBeforeInput={handlePhoneBeforeInput}
+                  onPaste={handlePhoneBlockPaste}
+                  onDrop={handlePhoneBlockPaste}
+                  onChange={(e) => {
+                    setPhoneEntry(e.target.value);
+                    setPhoneFormError(null);
+                  }}
+                  placeholder="+91 98220 23489"
+                  className="w-full min-h-[44px] px-gutter-md py-gutter-sm rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-on-surface font-mono text-[16px] sm:text-mono-md focus:border-light-primary focus:outline-none focus:ring-1 focus:ring-light-primary"
+                />
+              </div>
+
+              <div className="md:col-span-3 flex flex-col gap-gutter-xs">
+                <label
+                  htmlFor={confirmPhoneFieldId}
+                  className="font-label text-label-sm text-light-on-surface-variant"
+                >
+                  2. Re-enter Number to Confirm *
+                </label>
+                <input
+                  id={confirmPhoneFieldId}
+                  type="tel"
+                  inputMode="tel"
+                  autoComplete="off"
+                  required
+                  value={confirmPhoneEntry}
+                  onBeforeInput={handlePhoneBeforeInput}
+                  onPaste={handlePhoneBlockPaste}
+                  onDrop={handlePhoneBlockPaste}
+                  onChange={(e) => {
+                    setConfirmPhoneEntry(e.target.value);
+                    setPhoneFormError(null);
+                  }}
+                  placeholder="Re-type exact same number"
+                  className="w-full min-h-[44px] px-gutter-md py-gutter-sm rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-on-surface font-mono text-[16px] sm:text-mono-md focus:border-light-primary focus:outline-none focus:ring-1 focus:ring-light-primary"
+                />
+              </div>
+
+              <div className="md:col-span-3 flex flex-wrap items-center gap-gutter-xs">
+                <button
+                  type="submit"
+                  className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-1 px-gutter-md py-gutter-sm rounded-sm bg-light-secondary text-light-on-secondary hover:opacity-90 font-label text-label-lg transition-opacity duration-120 ease-state-change"
+                >
+                  <Plus className="w-4 h-4" aria-hidden="true" />
+                  {editingPhoneIndex !== null ? "Save Number" : "Add Number"}
+                </button>
+                {editingPhoneIndex !== null && (
+                  <button
+                    type="button"
+                    onClick={cancelEditPhone}
+                    className="min-h-[44px] px-gutter-md py-gutter-sm rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-on-surface hover:bg-light-surface-container font-label text-label-md"
+                  >
+                    Cancel
+                  </button>
+                )}
+              </div>
+            </div>
           </form>
         </section>
 
@@ -1348,8 +1579,8 @@ export function AdminClient({
                   aria-pressed={resolvedAdminFilter === "All"}
                   onClick={() => setAdminFilter("All")}
                   className={`shrink-0 min-h-[38px] px-gutter-md py-gutter-xs rounded-full border font-label text-label-md transition-colors duration-120 ease-state-change ${resolvedAdminFilter === "All"
-                      ? "bg-light-primary text-light-on-primary border-light-primary"
-                      : "bg-light-surface-container-lowest text-light-on-surface border-light-outline-variant hover:bg-light-surface-container-low"
+                    ? "bg-light-primary text-light-on-primary border-light-primary"
+                    : "bg-light-surface-container-lowest text-light-on-surface border-light-outline-variant hover:bg-light-surface-container-low"
                     }`}
                 >
                   All
@@ -1363,8 +1594,8 @@ export function AdminClient({
                       aria-pressed={active}
                       onClick={() => setAdminFilter(cat.name)}
                       className={`shrink-0 min-h-[38px] px-gutter-md py-gutter-xs rounded-full border font-label text-label-md transition-colors duration-120 ease-state-change ${active
-                          ? "bg-light-primary text-light-on-primary border-light-primary"
-                          : "bg-light-surface-container-lowest text-light-on-surface border-light-outline-variant hover:bg-light-surface-container-low"
+                        ? "bg-light-primary text-light-on-primary border-light-primary"
+                        : "bg-light-surface-container-lowest text-light-on-surface border-light-outline-variant hover:bg-light-surface-container-low"
                         }`}
                     >
                       {cat.pluralLabel}
@@ -1526,8 +1757,8 @@ export function AdminClient({
                           onClick={() => toggleProductStatus(p)}
                           aria-label={`Toggle visibility for ${p.name}, currently ${p.status}`}
                           className={`px-gutter-sm py-gutter-xs rounded-sm font-mono text-mono-sm ${p.status === "Draft"
-                              ? "bg-light-surface-container text-light-on-surface-variant"
-                              : "bg-light-secondary-container text-light-on-secondary-container"
+                            ? "bg-light-surface-container text-light-on-surface-variant"
+                            : "bg-light-secondary-container text-light-on-secondary-container"
                             }`}
                         >
                           {p.status}
@@ -1615,8 +1846,8 @@ export function AdminClient({
                         </a>
                         <span
                           className={`px-gutter-sm py-gutter-xs rounded-sm font-mono text-mono-sm ${q.status === "Contacted"
-                              ? "bg-light-secondary-container text-light-on-secondary-container"
-                              : "bg-light-surface-variant text-light-on-surface-variant"
+                            ? "bg-light-secondary-container text-light-on-secondary-container"
+                            : "bg-light-surface-variant text-light-on-surface-variant"
                             }`}
                         >
                           {q.status}
@@ -1679,309 +1910,6 @@ export function AdminClient({
                 );
               })
             )}
-          </div>
-        </section>
-
-        {/* Users, Roles & 2FA Security Management */}
-        <section
-          id="access"
-          aria-labelledby="authorized-access-heading"
-          className="scroll-mt-16 rounded-md border border-light-outline-variant bg-light-surface-container-lowest overflow-hidden"
-        >
-          <div className="p-gutter-md sm:p-gutter-lg border-b border-light-outline-variant flex flex-col sm:flex-row sm:items-center justify-between gap-gutter-md">
-            <div className="flex items-center gap-gutter-md">
-              <div className="w-10 h-10 rounded-sm bg-light-surface-variant text-light-on-surface-variant flex items-center justify-center shrink-0">
-                <Users className="w-5 h-5" aria-hidden="true" />
-              </div>
-              <div>
-                <h2
-                  id="authorized-access-heading"
-                  className="font-title text-title-lg text-light-on-surface"
-                >
-                  Users, Roles &amp; 2FA Email Access
-                </h2>
-                <p className="font-body text-body-sm text-light-on-surface-variant">
-                  Email-only sign-in protected by Two-Factor Authentication.
-                  Admin and Owner accounts have equal full dashboard access.
-                </p>
-              </div>
-            </div>
-
-            <span className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded-sm bg-light-secondary-container text-light-on-secondary-container font-mono text-mono-sm shrink-0">
-              <ShieldCheck className="w-4 h-4" aria-hidden="true" />
-              2FA Enforced
-            </span>
-          </div>
-
-          <div className="p-gutter-md sm:p-gutter-lg flex flex-col gap-gutter-lg">
-            {/* 2FA Backup Recovery Codes Card */}
-            <div className="rounded-md border border-light-outline-variant bg-light-surface-container-low p-gutter-md flex flex-col gap-gutter-md">
-              <div className="flex flex-col md:flex-row md:items-center justify-between gap-gutter-md">
-                <div className="flex items-start gap-gutter-sm">
-                  <ShieldCheck
-                    className="w-5 h-5 text-light-secondary shrink-0 mt-0.5"
-                    aria-hidden="true"
-                  />
-                  <div className="flex flex-col gap-0.5">
-                    <span className="font-label text-label-lg text-light-on-surface">
-                      Two-Factor Authentication (Authenticator App) Active
-                    </span>
-                    <span className="font-body text-body-sm text-light-on-surface-variant">
-                      Need fresh single-use backup codes? Confirm your current
-                      6-digit Authenticator code below to regenerate them.
-                    </span>
-                  </div>
-                </div>
-
-                <form
-                  onSubmit={handleRegenerateRecoveryCodes}
-                  className="flex flex-col sm:flex-row items-stretch sm:items-center gap-gutter-xs shrink-0"
-                >
-                  <label htmlFor={regenTotpId} className="visually-hidden">
-                    Current 6-digit Authenticator code
-                  </label>
-                  <input
-                    id={regenTotpId}
-                    type="text"
-                    inputMode="numeric"
-                    maxLength={6}
-                    value={regenTotpInput}
-                    onChange={(e) =>
-                      setRegenTotpInput(e.target.value.replace(/\D/g, "").slice(0, 6))
-                    }
-                    placeholder="2FA Code (6 digits)"
-                    className="w-full sm:w-40 min-h-[40px] px-gutter-sm py-gutter-xs rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-on-surface font-mono text-[16px] sm:text-mono-md text-center focus:border-light-primary focus:outline-none focus:ring-1 focus:ring-light-primary"
-                  />
-                  <button
-                    type="submit"
-                    disabled={regenLoading}
-                    className="min-h-[40px] px-gutter-md py-gutter-xs rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-on-surface hover:bg-light-surface-container font-label text-label-md disabled:opacity-60"
-                  >
-                    {regenLoading ? "Generating..." : "New Backup Codes"}
-                  </button>
-                </form>
-              </div>
-
-              {regeneratedCodes && (
-                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-gutter-xs pt-gutter-sm border-t border-light-outline-variant">
-                  {regeneratedCodes.map((c) => (
-                    <code
-                      key={c}
-                      className="px-gutter-sm py-gutter-xs rounded-sm bg-light-surface-container-lowest border border-light-outline-variant text-center font-mono text-mono-md text-light-on-surface"
-                    >
-                      {c}
-                    </code>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <form
-              onSubmit={handleCreateUser}
-              className="rounded-md border border-light-outline-variant bg-light-surface-container-low p-gutter-md flex flex-col gap-gutter-md"
-            >
-              <div className="flex items-center gap-gutter-xs">
-                <UserPlus
-                  className="w-4 h-4 text-light-primary"
-                  aria-hidden="true"
-                />
-                <span className="font-label text-label-lg text-light-on-surface">
-                  Create New User
-                </span>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-gutter-sm items-end">
-                <div className="lg:col-span-4 flex flex-col gap-gutter-xs">
-                  <label
-                    htmlFor={newUserNameId}
-                    className="font-label text-label-md text-light-on-surface"
-                  >
-                    Full Name <span aria-hidden="true">*</span>
-                  </label>
-                  <input
-                    id={newUserNameId}
-                    type="text"
-                    required
-                    value={newUserName}
-                    onChange={(e) => setNewUserName(e.target.value)}
-                    placeholder="e.g. Rajesh Pujari"
-                    className="w-full min-h-[44px] px-gutter-md py-gutter-sm rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-on-surface font-body text-[16px] sm:text-body-md focus:border-light-primary focus:outline-none focus:ring-1 focus:ring-light-primary"
-                  />
-                </div>
-
-                <div className="lg:col-span-4 flex flex-col gap-gutter-xs">
-                  <label
-                    htmlFor={newUserEmailId}
-                    className="font-label text-label-md text-light-on-surface"
-                  >
-                    Email Address <span aria-hidden="true">*</span>
-                  </label>
-                  <input
-                    id={newUserEmailId}
-                    type="email"
-                    inputMode="email"
-                    required
-                    value={newUserEmail}
-                    onChange={(e) => setNewUserEmail(e.target.value)}
-                    placeholder="user@pujariworks.in"
-                    className="w-full min-h-[44px] px-gutter-md py-gutter-sm rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-on-surface font-body text-[16px] sm:text-body-md focus:border-light-primary focus:outline-none focus:ring-1 focus:ring-light-primary"
-                  />
-                </div>
-
-                <div className="lg:col-span-2 flex flex-col gap-gutter-xs">
-                  <label
-                    htmlFor={newUserRoleId}
-                    className="font-label text-label-md text-light-on-surface"
-                  >
-                    Role
-                  </label>
-                  <select
-                    id={newUserRoleId}
-                    value={newUserRole}
-                    onChange={(e) =>
-                      setNewUserRole(e.target.value as AdminUserRole)
-                    }
-                    className="w-full min-h-[44px] px-gutter-sm py-gutter-sm rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-on-surface font-body text-[16px] sm:text-body-md focus:border-light-primary focus:outline-none focus:ring-1 focus:ring-light-primary"
-                  >
-                    <option value="user">User (Standard)</option>
-                    <option value="admin">Admin</option>
-                    <option value="owner">Owner</option>
-                  </select>
-                </div>
-
-                <div className="sm:col-span-2 lg:col-span-2">
-                  <button
-                    type="submit"
-                    disabled={creatingUser}
-                    className="w-full min-h-[44px] inline-flex items-center justify-center gap-1 px-gutter-md py-gutter-sm rounded-sm bg-light-primary text-light-on-primary hover:bg-light-primary-container font-label text-label-lg disabled:opacity-60"
-                  >
-                    <Plus className="w-4 h-4" aria-hidden="true" />
-                    {creatingUser ? "Creating..." : "Create User"}
-                  </button>
-                </div>
-              </div>
-              <p className="font-body text-body-sm text-light-on-surface-variant">
-                New Admin/Owner users sign in via Email OTP and must pair
-                their own 2FA Authenticator App on first login.
-              </p>
-            </form>
-
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-gutter-md">
-              {users.map((u) => {
-                const isSelf = activeUser?.id === u.id;
-                const privilegedCount = users.filter(
-                  (x) => x.role === "owner" || x.role === "admin"
-                ).length;
-                const isOnlyPrivileged =
-                  (u.role === "owner" || u.role === "admin") &&
-                  privilegedCount <= 1;
-
-                return (
-                  <article
-                    key={u.id}
-                    className="rounded-md border border-light-outline-variant bg-light-surface-container-lowest p-gutter-md flex flex-col justify-between gap-gutter-md"
-                  >
-                    <div className="flex items-start justify-between gap-gutter-sm">
-                      <div className="flex flex-col min-w-0 gap-1">
-                        <div className="flex flex-wrap items-center gap-gutter-xs">
-                          <h3 className="font-title text-title-md text-light-on-surface">
-                            {u.name}
-                          </h3>
-                          <span
-                            className={`px-gutter-sm py-0.5 rounded-sm font-mono text-mono-sm uppercase ${
-                              u.role === "owner"
-                                ? "bg-light-primary text-light-on-primary"
-                                : u.role === "admin"
-                                ? "bg-light-secondary-container text-light-on-secondary-container"
-                                : "bg-light-surface-container text-light-on-surface-variant"
-                            }`}
-                          >
-                            {u.role}
-                          </span>
-                          {(u.role === "owner" || u.role === "admin") && (
-                            <span
-                              className={`px-gutter-xs py-0.5 rounded-sm font-mono text-mono-sm ${
-                                u.twoFactorEnabled
-                                  ? "bg-light-secondary-container text-light-on-secondary-container"
-                                  : "bg-light-surface-variant text-light-on-surface-variant"
-                              }`}
-                            >
-                              {u.twoFactorEnabled ? "2FA Active" : "2FA Pending"}
-                            </span>
-                          )}
-                          {isSelf && (
-                            <span className="px-gutter-xs py-0.5 rounded-sm bg-light-surface-variant text-light-on-surface-variant font-mono text-mono-sm">
-                              You
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="flex items-center gap-gutter-xs font-mono text-mono-sm text-light-on-surface-variant break-all">
-                          <Mail
-                            className="w-3.5 h-3.5 shrink-0"
-                            aria-hidden="true"
-                          />
-                          <span>{u.email}</span>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="pt-gutter-sm border-t border-light-outline-variant flex flex-wrap items-center justify-between gap-gutter-xs">
-                      <label className="inline-flex items-center gap-gutter-xs">
-                        <span className="font-label text-label-sm text-light-on-surface-variant">
-                          Role:
-                        </span>
-                        <select
-                          aria-label={`Role for ${u.name}`}
-                          value={u.role}
-                          disabled={
-                            updatingUserId === u.id ||
-                            isOnlyPrivileged ||
-                            isSelf
-                          }
-                          onChange={(e) =>
-                            void handleRoleChange(
-                              u,
-                              e.target.value as AdminUserRole
-                            )
-                          }
-                          className="min-h-[38px] px-gutter-sm py-gutter-xs rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-on-surface font-label text-label-md disabled:opacity-60"
-                        >
-                          <option value="user">User</option>
-                          <option value="admin">Admin</option>
-                          <option value="owner">Owner</option>
-                        </select>
-                      </label>
-
-                      <div className="flex items-center gap-gutter-xs">
-                        <button
-                          type="button"
-                          onClick={() => openEditUserDrawer(u)}
-                          className="min-h-[38px] inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-on-surface hover:bg-light-surface-container font-label text-label-md"
-                        >
-                          <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
-                          Edit Email / Info
-                        </button>
-                        <button
-                          type="button"
-                          disabled={
-                            updatingUserId === u.id ||
-                            isSelf ||
-                            isOnlyPrivileged
-                          }
-                          onClick={() => void handleDeleteUser(u)}
-                          aria-label={`Delete user ${u.name}`}
-                          className="min-h-[38px] inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-error hover:bg-light-error-container font-label text-label-md disabled:opacity-45"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                          Delete
-                        </button>
-                      </div>
-                    </div>
-                  </article>
-                );
-              })}
-            </div>
           </div>
         </section>
       </main>
@@ -2519,124 +2447,35 @@ export function AdminClient({
         )}
       </DrawerDialog>
 
-      {/* Edit User / Change Admin Email Drawer */}
-      <DrawerDialog
-        open={Boolean(editingUser)}
-        onClose={() => setEditingUser(null)}
-        labelledBy={editUserDrawerHeadingId}
-      >
-        {editingUser && (
-          <form onSubmit={handleSaveUserEdit} className="min-h-full flex flex-col">
-            <header className="sticky top-0 z-10 flex items-center justify-between px-gutter-md sm:px-gutter-lg py-gutter-md border-b border-light-outline-variant bg-light-surface-container-low">
-              <div>
-                <p className="font-mono text-mono-sm text-light-on-surface-variant uppercase">
-                  User &amp; Role Settings
-                </p>
-                <h1
-                  id={editUserDrawerHeadingId}
-                  className="font-title text-title-lg text-light-on-surface"
-                >
-                  Edit {editingUser.name}
-                </h1>
-              </div>
-              <button
-                type="button"
-                onClick={() => setEditingUser(null)}
-                aria-label="Close user drawer"
-                className="inline-flex items-center justify-center w-9 h-9 rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-on-surface hover:bg-light-surface-container"
-              >
-                <X className="w-4 h-4" aria-hidden="true" />
-              </button>
-            </header>
-
-            <div className="flex-1 p-gutter-md sm:p-gutter-lg flex flex-col gap-gutter-md overflow-y-auto">
-              <div className="flex flex-col gap-gutter-xs">
-                <label
-                  htmlFor="edit-user-name"
-                  className="font-label text-label-md text-light-on-surface"
-                >
-                  Full name <span aria-hidden="true">*</span>
-                </label>
-                <input
-                  id="edit-user-name"
-                  required
-                  autoFocus
-                  type="text"
-                  value={editUserName}
-                  onChange={(e) => setEditUserName(e.target.value)}
-                  className="w-full min-h-[44px] px-gutter-md py-gutter-sm rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-on-surface font-body text-[16px] sm:text-body-md focus:border-light-primary focus:outline-none focus:ring-1 focus:ring-light-primary"
-                />
-              </div>
-
-              <div className="flex flex-col gap-gutter-xs">
-                <label
-                  htmlFor="edit-user-email"
-                  className="font-label text-label-md text-light-on-surface"
-                >
-                  Email address (used for Email OTP sign-in){" "}
-                  <span aria-hidden="true">*</span>
-                </label>
-                <input
-                  id="edit-user-email"
-                  required
-                  type="email"
-                  inputMode="email"
-                  value={editUserEmail}
-                  onChange={(e) => setEditUserEmail(e.target.value)}
-                  placeholder="newadmin@pujariworks.in"
-                  className="w-full min-h-[44px] px-gutter-md py-gutter-sm rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-on-surface font-body text-[16px] sm:text-body-md focus:border-light-primary focus:outline-none focus:ring-1 focus:ring-light-primary"
-                />
-              </div>
-
-              <div className="flex flex-col gap-gutter-xs">
-                <label
-                  htmlFor="edit-user-role"
-                  className="font-label text-label-md text-light-on-surface"
-                >
-                  Account role
-                </label>
-                <select
-                  id="edit-user-role"
-                  value={editUserRole}
-                  disabled={
-                    ((editingUser.role === "owner" ||
-                      editingUser.role === "admin") &&
-                      users.filter(
-                        (x) => x.role === "owner" || x.role === "admin"
-                      ).length <= 1) ||
-                    editingUser.id === activeUser?.id
-                  }
-                  onChange={(e) =>
-                    setEditUserRole(e.target.value as AdminUserRole)
-                  }
-                  className="w-full min-h-[44px] px-gutter-md py-gutter-sm rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-on-surface font-body text-[16px] sm:text-body-md focus:border-light-primary focus:outline-none focus:ring-1 focus:ring-light-primary disabled:opacity-60"
-                >
-                  <option value="user">User (Standard — No Admin Access)</option>
-                  <option value="admin">Admin (Full Access)</option>
-                  <option value="owner">Owner (Full Access)</option>
-                </select>
-              </div>
-            </div>
-
-            <footer className="sticky bottom-0 flex items-center justify-end gap-gutter-sm px-gutter-md sm:px-gutter-lg py-gutter-md border-t border-light-outline-variant bg-light-surface-container-low">
-              <button
-                type="button"
-                onClick={() => setEditingUser(null)}
-                className="min-h-[44px] px-gutter-md py-gutter-sm rounded-sm border border-light-outline-variant bg-light-surface-container-lowest font-label text-label-lg text-light-on-surface hover:bg-light-surface-container"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={savingUserEdit}
-                className="min-h-[44px] px-gutter-lg py-gutter-sm rounded-sm bg-light-primary text-light-on-primary hover:bg-light-primary-container font-label text-label-lg disabled:opacity-60"
-              >
-                {savingUserEdit ? "Saving..." : "Save Changes"}
-              </button>
-            </footer>
-          </form>
-        )}
-      </DrawerDialog>
+      {/* Always-visible Floating Success / Error Toast */}
+      {banner && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed bottom-5 left-4 right-4 sm:left-auto sm:right-6 z-50 max-w-md rounded-md border px-gutter-lg py-gutter-md shadow-xl flex items-center justify-between gap-gutter-md ${
+            banner.isError
+              ? "border-light-error bg-light-error-container text-light-on-error-container"
+              : "border-light-secondary bg-light-secondary-container text-light-on-secondary-container"
+          }`}
+        >
+          <div className="flex items-center gap-gutter-sm min-w-0">
+            {banner.isError ? (
+              <AlertTriangle className="w-5 h-5 shrink-0" aria-hidden="true" />
+            ) : (
+              <CheckCircle2 className="w-5 h-5 shrink-0" aria-hidden="true" />
+            )}
+            <span className="font-body text-body-md">{banner.message}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setBanner(null)}
+            aria-label="Dismiss message"
+            className="p-gutter-xs rounded-sm hover:bg-light-surface-container-lowest shrink-0"
+          >
+            <X className="w-4 h-4" aria-hidden="true" />
+          </button>
+        </div>
+      )}
     </div>
   );
 }

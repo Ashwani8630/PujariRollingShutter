@@ -3,7 +3,7 @@ import {
   readWorkshopServerState,
   writeWorkshopServerState,
 } from "@/lib/workshop-server";
-import { QuoteInquiry } from "@/lib/workshop-store";
+import { QuoteInquiry, validateWorkshopPhone } from "@/lib/workshop-store";
 
 export async function POST(req: NextRequest) {
   let body: Partial<QuoteInquiry>;
@@ -24,6 +24,19 @@ export async function POST(req: NextRequest) {
   ) {
     return NextResponse.json(
       { ok: false, error: "Missing required quote fields." },
+      { status: 400 }
+    );
+  }
+
+  const phoneCheck = validateWorkshopPhone(body.phone);
+  if (!phoneCheck.valid) {
+    return NextResponse.json(
+      {
+        ok: false,
+        error:
+          phoneCheck.error ||
+          "Please enter a valid mobile number (at least 10 digits).",
+      },
       { status: 400 }
     );
   }

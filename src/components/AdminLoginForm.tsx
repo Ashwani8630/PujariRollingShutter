@@ -25,7 +25,11 @@ interface OtpChallengeInfo {
   delivery: "email" | "webhook" | "server-console";
 }
 
-export function AdminLoginForm() {
+export function AdminLoginForm({
+  twoFactorPaused = true,
+}: {
+  twoFactorPaused?: boolean;
+}) {
   const router = useRouter();
   const [step, setStep] = useState<LoginStep>("email");
   const [email, setEmail] = useState("");
@@ -87,7 +91,7 @@ export function AdminLoginForm() {
       });
       setOtp("");
       setTotpCode("");
-      setSecondsLeft(data.expiresInSeconds || 300);
+      setSecondsLeft(data.expiresInSeconds || 600);
       setStep("verify");
     } catch {
       setError("Network error while sending Email OTP. Please retry.");
@@ -115,7 +119,11 @@ export function AdminLoginForm() {
 
     const cleanOtp = otp.replace(/\D/g, "");
     if (cleanOtp.length !== 6) {
-      setError("Enter the 6-digit OTP sent to your email.");
+      setError(
+        challenge?.delivery === "server-console"
+          ? "Enter the 6-digit OTP shown in your npm run dev terminal."
+          : "Enter the 6-digit OTP sent to your email."
+      );
       return;
     }
 
@@ -165,7 +173,9 @@ export function AdminLoginForm() {
                 Pujari Rolling Shutter
               </span>
               <span className="font-mono text-mono-sm text-light-on-surface-variant truncate">
-                2FA Email Admin Verification
+                {twoFactorPaused
+                  ? "Email OTP Admin Verification"
+                  : "2FA Email Admin Verification"}
               </span>
             </div>
           </div>
@@ -198,7 +208,9 @@ export function AdminLoginForm() {
             </div>
             <div className="flex flex-col gap-gutter-xs">
               <p className="font-mono text-mono-sm text-light-on-surface-variant uppercase">
-                Email OTP + 2FA Protected
+                {twoFactorPaused
+                  ? "Email OTP Auth (2FA Paused)"
+                  : "Email OTP + 2FA Protected"}
               </p>
               <h1
                 id="admin-login-heading"
@@ -206,19 +218,27 @@ export function AdminLoginForm() {
               >
                 {step === "email"
                   ? "Admin / Owner Sign In"
+                  : twoFactorPaused
+                  ? "Verify Email OTP"
                   : "Verify Email OTP & 2FA"}
               </h1>
               <p className="font-body text-body-sm text-light-on-surface-variant">
                 {step === "email"
-                  ? "Enter your authorized Admin/Owner email address to verify via 6-digit OTP and 2FA."
+                  ? twoFactorPaused
+                    ? "Enter your authorized Admin/Owner email address to sign in with a 6-digit Email OTP."
+                    : "Enter your authorized Admin/Owner email address to verify via 6-digit OTP and 2FA."
                   : challenge?.delivery === "server-console"
                   ? `SMTP is not configured in .env.local yet — check your "npm run dev" terminal for the 6-digit OTP${
                       challenge.requiresTotp
                         ? " and enter your 2FA Authenticator code."
+                        : twoFactorPaused
+                        ? "."
                         : ". You will pair 2FA next."
                     }`
                   : challenge?.requiresTotp
                   ? `Enter the 6-digit OTP sent to ${challenge.email} AND your 2FA Authenticator code.`
+                  : twoFactorPaused
+                  ? `Enter the 6-digit OTP sent to ${challenge?.email} to open the Admin Panel.`
                   : `Enter the 6-digit OTP sent to ${challenge?.email}. First-time sign-in requires pairing 2FA next.`}
               </p>
             </div>
@@ -239,6 +259,7 @@ export function AdminLoginForm() {
 
           {step === "email" ? (
             <form
+              key="email-form"
               onSubmit={handleEmailSubmit}
               noValidate
               className="flex flex-col gap-gutter-md"
@@ -287,10 +308,32 @@ export function AdminLoginForm() {
             </form>
           ) : (
             <form
+              key="verify-form"
               onSubmit={handleVerifySubmit}
               noValidate
               className="flex flex-col gap-gutter-md"
             >
+              {challenge?.delivery === "server-console" && (
+                <div className="rounded-sm border border-light-outline-variant bg-light-surface-variant px-gutter-md py-gutter-sm flex flex-col gap-1">
+                  <span className="font-label text-label-md text-light-on-surface">
+                    No email was sent to Gmail (SMTP is not set in .env.local)
+                  </span>
+                  <span className="font-body text-body-sm text-light-on-surface-variant">
+                    Check your{" "}
+                    <code className="font-mono text-mono-sm">npm run dev</code>{" "}
+                    terminal for{" "}
+                    <code className="font-mono text-mono-sm">
+                      [ADMIN LOGIN OTP] Code
+                    </code>
+                    , or add{" "}
+                    <code className="font-mono text-mono-sm">SMTP_USER</code>{" "}
+                    and a 16-char Gmail App Password as{" "}
+                    <code className="font-mono text-mono-sm">SMTP_PASS</code> in{" "}
+                    <code className="font-mono text-mono-sm">.env.local</code>.
+                  </span>
+                </div>
+              )}
+
               <div className="rounded-sm border border-light-outline-variant bg-light-surface-container-low px-gutter-md py-gutter-sm flex items-center justify-between gap-gutter-sm">
                 <div className="flex flex-col min-w-0">
                   <span className="font-mono text-mono-sm text-light-on-surface-variant">
@@ -323,7 +366,10 @@ export function AdminLoginForm() {
                     htmlFor={otpInputId}
                     className="font-label text-label-md text-light-on-surface"
                   >
-                    1. Email OTP (6 digits) <span aria-hidden="true">*</span>
+                    {twoFactorPaused
+                      ? "Email OTP (6 digits)"
+                      : "1. Email OTP (6 digits)"}{" "}
+                    <span aria-hidden="true">*</span>
                   </label>
                   <span className="font-mono text-mono-sm text-light-on-surface-variant tabular-nums">
                     {secondsLeft > 0 ? `Expires ${mm}:${ss}` : "OTP expired"}
@@ -349,8 +395,8 @@ export function AdminLoginForm() {
                     onChange={(e) =>
                       setOtp(e.target.value.replace(/\D/g, "").slice(0, 6))
                     }
-                    placeholder="••••••"
-                    className="w-full min-h-[48px] pl-10 pr-gutter-md py-gutter-sm rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-on-surface font-mono text-[20px] tracking-[0.35em] text-center focus:border-light-primary focus:outline-none focus:ring-1 focus:ring-light-primary"
+                    placeholder="Type 6-digit code"
+                    className="w-full min-h-[48px] pl-10 pr-gutter-md py-gutter-sm rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-on-surface font-mono text-[20px] tracking-[0.35em] text-center placeholder:tracking-normal placeholder:text-body-md placeholder:text-light-outline focus:border-light-primary focus:outline-none focus:ring-1 focus:ring-light-primary"
                   />
                 </div>
               </div>
@@ -394,6 +440,8 @@ export function AdminLoginForm() {
                   ? "Verifying..."
                   : challenge?.requiresTotp
                   ? "Verify OTP + 2FA & Sign In"
+                  : twoFactorPaused
+                  ? "Verify Email OTP & Sign In"
                   : "Verify Email OTP & Setup 2FA"}
               </button>
 

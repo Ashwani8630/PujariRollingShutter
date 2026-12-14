@@ -8,7 +8,7 @@ import { AdminTwoFactorSetup } from "@/components/AdminTwoFactorSetup";
 import {
   beginTwoFactorSetup,
   getAdminSession,
-  listPublicAdminUsers,
+  isTwoFactorAuthEnabled,
 } from "@/lib/admin-auth";
 
 export const metadata: Metadata = {
@@ -19,12 +19,16 @@ export const metadata: Metadata = {
 
 async function AdminGate() {
   await connection();
+  const twoFactorActive = isTwoFactorAuthEnabled();
   const session = await getAdminSession();
   if (!session) {
-    return <AdminLoginForm />;
+    return <AdminLoginForm twoFactorPaused={!twoFactorActive} />;
   }
 
-  if (!session.twoFactorEnabled || !session.twoFactorVerified) {
+  if (
+    twoFactorActive &&
+    (!session.twoFactorEnabled || !session.twoFactorVerified)
+  ) {
     const setup = beginTwoFactorSetup(session.userId);
     let initialQrDataUrl: string | null = null;
     let initialSecret = "";
@@ -47,7 +51,6 @@ async function AdminGate() {
     );
   }
 
-  const initialUsers = listPublicAdminUsers();
   return (
     <AdminClient
       currentUser={{
@@ -57,7 +60,8 @@ async function AdminGate() {
         email: session.email,
         twoFactorEnabled: session.twoFactorEnabled,
       }}
-      initialUsers={initialUsers}
+      twoFactorPaused={!twoFactorActive}
+      sessionExpiresAt={session.exp}
     />
   );
 }

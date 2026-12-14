@@ -2,9 +2,11 @@
 
 import Image from "next/image";
 import Link from "next/link";
-import { useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import {
+  AlertTriangle,
   CheckCircle2,
+  MapPin,
   MessageCircle,
   Package,
   Phone,
@@ -17,12 +19,22 @@ import { useWorkshopState } from "@/lib/use-workshop-state";
 import {
   buildTelHref,
   buildWhatsAppUrl,
+  deriveSkuPrefix,
   Product,
+  validateWorkshopPhone,
 } from "@/lib/workshop-store";
 
 export function CatalogClient() {
-  const { products, categories, workshopPhone, addQuoteInquiry } =
-    useWorkshopState();
+  const {
+    products,
+    categories,
+    workshopPhone,
+    workshopContacts,
+    workshopName,
+    workshopSubheading,
+    workshopAddress,
+    addQuoteInquiry,
+  } = useWorkshopState();
 
   const [activeCategory, setActiveCategory] = useState<string>("All");
   const [searchQuery, setSearchQuery] = useState("");
@@ -36,6 +48,15 @@ export function CatalogClient() {
     whatsAppHref?: string;
     isError?: boolean;
   } | null>(null);
+
+  useEffect(() => {
+    if (!banner) return;
+    const ms = banner.whatsAppHref ? 8000 : banner.isError ? 7000 : 5000;
+    const timer = window.setTimeout(() => {
+      setBanner(null);
+    }, ms);
+    return () => window.clearTimeout(timer);
+  }, [banner]);
 
   // Controlled Quote Form state with blur-time validation feedback
   const [customerName, setCustomerName] = useState("");
@@ -101,9 +122,8 @@ export function CatalogClient() {
   }, [products, inspectSku]);
 
   const nameInvalid = Boolean(touched.name && !customerName.trim());
-  const phoneInvalid = Boolean(
-    touched.phone && customerPhone.replace(/\D/g, "").length < 7
-  );
+  const customerPhoneCheck = validateWorkshopPhone(customerPhone);
+  const phoneInvalid = Boolean(touched.phone && !customerPhoneCheck.valid);
 
   function resetFilters() {
     setSearchQuery("");
@@ -118,7 +138,7 @@ export function CatalogClient() {
   function handleQuoteSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     setTouched({ name: true, phone: true });
-    if (!customerName.trim() || customerPhone.replace(/\D/g, "").length < 7) {
+    if (!customerName.trim() || !customerPhoneCheck.valid) {
       return;
     }
 
@@ -140,7 +160,7 @@ export function CatalogClient() {
       return;
     }
 
-    const waSummary = `Hello Pujari Rolling Shutter & Labour Works, I submitted inquiry ${result.quote?.id} for ${productLabel}. Name: ${customerName.trim()}, Phone: ${customerPhone.trim()}, Opening: ${openingDims.trim() || "Need measurement"}${siteNotes.trim() ? `, Notes: ${siteNotes.trim()}` : ""}`;
+    const waSummary = `Hello ${workshopName}, I submitted inquiry ${result.quote?.id} for ${productLabel}. Name: ${customerName.trim()}, Phone: ${customerPhone.trim()}, Opening: ${openingDims.trim() || "Need measurement"}${siteNotes.trim() ? `, Notes: ${siteNotes.trim()}` : ""}`;
 
     setCustomerName("");
     setCustomerPhone("");
@@ -157,7 +177,7 @@ export function CatalogClient() {
 
   const generalWhatsAppHref = buildWhatsAppUrl(
     workshopPhone,
-    "Hello Pujari Rolling Shutter & Labour Works, I'd like to book or get details for a custom wall piece."
+    `Hello ${workshopName}, I'd like to book or get details for a custom wall piece.`
   );
 
   return (
@@ -167,15 +187,17 @@ export function CatalogClient() {
         <div className="max-w-7xl mx-auto px-gutter-md md:px-page-margin py-gutter-md flex flex-wrap items-center justify-between gap-gutter-md">
           <a href="#catalog" className="flex items-center gap-gutter-sm">
             <div className="w-9 h-9 rounded-sm bg-light-primary text-light-on-primary flex items-center justify-center font-headline text-title-md shrink-0">
-              PR
+              {deriveSkuPrefix(workshopName)}
             </div>
             <div className="flex flex-col">
               <span className="font-headline text-title-md text-light-on-surface">
-                Pujari Rolling Shutter &amp; Labour Works
+                {workshopName}
               </span>
-              <span className="font-mono text-mono-sm text-light-on-surface-variant">
-                {categories.map((c) => c.pluralLabel).join(" · ")}
-              </span>
+              {workshopSubheading && (
+                <span className="font-mono text-mono-sm text-light-on-surface-variant">
+                  {workshopSubheading}
+                </span>
+              )}
             </div>
           </a>
 
@@ -183,18 +205,30 @@ export function CatalogClient() {
             aria-label="Primary actions"
             className="flex flex-wrap items-center gap-gutter-sm"
           >
-            <a
-              href={buildTelHref(workshopPhone)}
-              className="hidden sm:inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded-sm text-light-on-surface hover:bg-light-surface-container-low transition-colors duration-120 ease-state-change"
-            >
-              <Phone
-                className="w-4 h-4 text-light-primary"
-                aria-hidden="true"
-              />
-              <span className="font-mono text-mono-md tabular-nums">
-                {workshopPhone}
-              </span>
-            </a>
+            <div className="flex flex-wrap items-center gap-gutter-xs">
+              {workshopContacts.map((contact, idx) => (
+                <a
+                  key={`${contact.phone}-${idx}`}
+                  href={buildTelHref(contact.phone)}
+                  className={`${
+                    idx > 0 ? "hidden md:inline-flex" : "hidden sm:inline-flex"
+                  } items-center gap-gutter-xs px-gutter-sm py-gutter-sm rounded-sm text-light-on-surface hover:bg-light-surface-container-low transition-colors duration-120 ease-state-change`}
+                >
+                  <Phone
+                    className="w-4 h-4 text-light-primary shrink-0"
+                    aria-hidden="true"
+                  />
+                  {contact.name && (
+                    <span className="font-label text-label-sm text-light-on-surface-variant">
+                      {contact.name}:
+                    </span>
+                  )}
+                  <span className="font-mono text-mono-md tabular-nums">
+                    {contact.phone}
+                  </span>
+                </a>
+              ))}
+            </div>
 
             <a
               href={generalWhatsAppHref}
@@ -275,7 +309,7 @@ export function CatalogClient() {
                 </span>
               </div>
               <div className="flex flex-col gap-gutter-xs">
-                <span className="font-mono text-mono-md text-light-on-surface tabular-nums">
+                <span className="font-mono text-mono-md text-light-on-surface">
                   Powder Coat
                 </span>
                 <span className="font-body text-body-sm text-light-on-surface-variant">
@@ -283,6 +317,42 @@ export function CatalogClient() {
                 </span>
               </div>
             </div>
+
+            {workshopContacts.length > 0 && (
+              <div className="flex flex-wrap items-center gap-gutter-xs">
+                <span className="font-label text-label-sm text-light-on-surface-variant uppercase tracking-wide mr-1">
+                  Call Shop:
+                </span>
+                {workshopContacts.map((contact, idx) => (
+                  <a
+                    key={`hero-${contact.phone}-${idx}`}
+                    href={buildTelHref(contact.phone)}
+                    className="inline-flex items-center gap-1 px-gutter-sm py-1 rounded-sm border border-light-outline-variant bg-light-surface-container-lowest text-light-on-surface hover:bg-light-surface-container font-mono text-mono-sm tabular-nums"
+                  >
+                    <Phone
+                      className="w-3.5 h-3.5 text-light-primary shrink-0"
+                      aria-hidden="true"
+                    />
+                    {contact.name && (
+                      <span className="font-label text-label-sm text-light-on-surface-variant">
+                        {contact.name}:
+                      </span>
+                    )}
+                    <span>{contact.phone}</span>
+                  </a>
+                ))}
+              </div>
+            )}
+
+            {workshopAddress && (
+              <div className="flex items-center gap-gutter-xs text-light-on-surface-variant font-body text-body-sm">
+                <MapPin
+                  className="w-4 h-4 text-light-primary shrink-0"
+                  aria-hidden="true"
+                />
+                <span>{workshopAddress}</span>
+              </div>
+            )}
           </div>
 
           {/* Featured Signature Piece */}
@@ -336,45 +406,6 @@ export function CatalogClient() {
         id="catalog"
         className="flex-1 max-w-7xl w-full mx-auto px-gutter-md md:px-page-margin py-gutter-xl md:py-section flex flex-col gap-gutter-xl"
       >
-        {/* Toast / Registration Feedback Banner */}
-        {banner && (
-          <div
-            role="status"
-            aria-live="polite"
-            className={`rounded-md border px-gutter-lg py-gutter-md flex flex-wrap items-center justify-between gap-gutter-md ${
-              banner.isError
-                ? "border-light-error bg-light-error-container text-light-on-error-container"
-                : "border-light-secondary bg-light-secondary-container text-light-on-secondary-container"
-            }`}
-          >
-            <div className="flex items-center gap-gutter-sm">
-              <CheckCircle2 className="w-5 h-5 shrink-0" aria-hidden="true" />
-              <span className="font-body text-body-md">{banner.message}</span>
-            </div>
-            <div className="flex items-center gap-gutter-sm">
-              {banner.whatsAppHref && (
-                <a
-                  href={banner.whatsAppHref}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded-sm bg-light-secondary text-light-on-secondary font-label text-label-md hover:opacity-90"
-                >
-                  <MessageCircle className="w-4 h-4" aria-hidden="true" />
-                  Send on WhatsApp
-                </a>
-              )}
-              <button
-                type="button"
-                onClick={() => setBanner(null)}
-                aria-label="Dismiss message"
-                className="p-gutter-xs rounded-sm hover:bg-light-surface-container-lowest"
-              >
-                <X className="w-4 h-4" aria-hidden="true" />
-              </button>
-            </div>
-          </div>
-        )}
-
         {/* Filter & Search Bar */}
         <search className="flex flex-col md:flex-row md:items-center justify-between gap-gutter-md">
           <div
@@ -525,23 +556,33 @@ export function CatalogClient() {
         <div className="max-w-7xl mx-auto px-gutter-md md:px-page-margin py-gutter-xl flex flex-col md:flex-row items-start md:items-center justify-between gap-gutter-md">
           <div className="flex flex-col gap-gutter-xs">
             <span className="font-headline text-title-md text-light-on-surface">
-              Pujari Rolling Shutter &amp; Labour Works
+              {workshopName}
             </span>
-            <span className="font-body text-body-sm text-light-on-surface-variant">
-              Unit 14, Foundry Industrial Yard · Mon–Sat 8:00 AM – 6:00 PM
+            <span className="inline-flex items-center gap-1 font-body text-body-sm text-light-on-surface-variant">
+              <MapPin className="w-3.5 h-3.5 text-light-primary shrink-0" aria-hidden="true" />
+              <span>{workshopAddress}</span>
             </span>
           </div>
-          <div className="flex flex-wrap items-center gap-gutter-lg">
-            <a
-              href={buildTelHref(workshopPhone)}
-              className="font-mono text-mono-sm text-light-on-surface hover:text-light-primary tabular-nums"
-            >
-              Call: {workshopPhone}
-            </a>
+          <div className="flex flex-wrap items-center gap-gutter-md">
+            <div className="flex flex-wrap items-center gap-gutter-md">
+              {workshopContacts.map((contact, idx) => (
+                <a
+                  key={`${contact.phone}-${idx}`}
+                  href={buildTelHref(contact.phone)}
+                  className="inline-flex items-center gap-1 font-mono text-mono-sm text-light-on-surface hover:text-light-primary tabular-nums"
+                >
+                  <Phone className="w-3.5 h-3.5 text-light-primary shrink-0" aria-hidden="true" />
+                  <span>
+                    Call{contact.name ? ` (${contact.name})` : ""}:{" "}
+                    {contact.phone}
+                  </span>
+                </a>
+              ))}
+            </div>
             <a
               href={buildWhatsAppUrl(
                 workshopPhone,
-                "Hello Pujari Rolling Shutter & Labour Works, I have a Custom Wall Inquiry."
+                `Hello ${workshopName}, I have a Custom Wall Inquiry.`
               )}
               target="_blank"
               rel="noopener noreferrer"
@@ -673,7 +714,7 @@ export function CatalogClient() {
               <a
                 href={buildWhatsAppUrl(
                   workshopPhone,
-                  `Hello Pujari Rolling Shutter & Labour Works, I'd like details for ${inspectedProduct.name} (${inspectedProduct.sku}).`
+                  `Hello ${workshopName}, I'd like details for ${inspectedProduct.name} (${inspectedProduct.sku}).`
                 )}
                 target="_blank"
                 rel="noopener noreferrer"
@@ -815,7 +856,8 @@ export function CatalogClient() {
                   id={`${phoneInputId}-err`}
                   className="font-body text-body-sm text-light-error"
                 >
-                  Enter a valid phone or WhatsApp number (at least 7 digits).
+                  {customerPhoneCheck.error ||
+                    "Enter a valid phone or WhatsApp number (at least 10 digits)."}
                 </p>
               )}
             </div>
@@ -875,6 +917,49 @@ export function CatalogClient() {
           </footer>
         </form>
       </DrawerDialog>
+
+      {/* Always-visible Floating Feedback Toast */}
+      {banner && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed top-20 left-4 right-4 sm:left-auto sm:right-6 z-50 max-w-md rounded-md border px-gutter-lg py-gutter-md shadow-xl flex flex-wrap items-center justify-between gap-gutter-sm ${
+            banner.isError
+              ? "border-light-error bg-light-error-container text-light-on-error-container"
+              : "border-light-secondary bg-light-secondary-container text-light-on-secondary-container"
+          }`}
+        >
+          <div className="flex items-center gap-gutter-sm min-w-0">
+            {banner.isError ? (
+              <AlertTriangle className="w-5 h-5 shrink-0" aria-hidden="true" />
+            ) : (
+              <CheckCircle2 className="w-5 h-5 shrink-0" aria-hidden="true" />
+            )}
+            <span className="font-body text-body-md">{banner.message}</span>
+          </div>
+          <div className="flex items-center gap-gutter-xs ml-auto">
+            {banner.whatsAppHref && (
+              <a
+                href={banner.whatsAppHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded-sm bg-light-secondary text-light-on-secondary font-label text-label-md hover:opacity-90"
+              >
+                <MessageCircle className="w-4 h-4" aria-hidden="true" />
+                Send on WhatsApp
+              </a>
+            )}
+            <button
+              type="button"
+              onClick={() => setBanner(null)}
+              aria-label="Dismiss message"
+              className="p-gutter-xs rounded-sm hover:bg-light-surface-container-lowest shrink-0"
+            >
+              <X className="w-4 h-4" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

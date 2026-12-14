@@ -7,6 +7,7 @@ import {
   getOtpCookieOptions,
   isHttpsRequest,
   isPrivilegedRole,
+  isTwoFactorAuthEnabled,
   isValidEmail,
   listAdminUsers,
 } from "@/lib/admin-auth";
@@ -120,7 +121,10 @@ export async function POST(req: NextRequest) {
       email: user.email,
       userName: user.name,
       role: user.role,
-      requiresTotp: Boolean(user.totpEnabled && user.totpSecretEncrypted),
+      requiresTotp:
+        isTwoFactorAuthEnabled() &&
+        Boolean(user.totpEnabled && user.totpSecretEncrypted),
+      twoFactorPaused: !isTwoFactorAuthEnabled(),
       expiresInSeconds: challenge.expiresInSeconds,
       delivery: deliveryResult.delivery,
     });
